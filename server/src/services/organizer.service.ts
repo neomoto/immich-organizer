@@ -19,6 +19,7 @@ import { DB } from 'src/schema';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
 import { AlbumService } from 'src/services/album.service';
 import { BaseService } from 'src/services/base.service';
+import { ORGANIZER_INTERNAL_HEADERS, OrganizerForwardOptions } from 'src/services/organizer-contract';
 import { TagService } from 'src/services/tag.service';
 
 type MetadataValues = Partial<
@@ -176,15 +177,32 @@ export class OrganizerService extends BaseService {
       .sort((a, b) => b.path.length - a.path.length);
     return { writable: !!mounts[0] && !mounts[0].options.split(',').includes('ro') };
   }
-  async forward<T = Record<string, unknown>>(owner: string, path: string, method = 'GET', body?: unknown): Promise<T> {
+  async forward<T = Record<string, unknown>>(
+    owner: string,
+    path: string,
+    method = 'GET',
+    body?: unknown,
+    options: OrganizerForwardOptions = {},
+  ): Promise<T> {
     const url = process.env.ORGANIZER_URL;
     const secret = process.env.ORGANIZER_SECRET;
     if (!url || !secret) {
       throw new ServiceUnavailableException('Organizer worker is not configured');
     }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${secret}`,
+      [ORGANIZER_INTERNAL_HEADERS.owner]: owner,
+      'Content-Type': 'application/json',
+    };
+    if (options.actor) {
+      headers[ORGANIZER_INTERNAL_HEADERS.actor] = options.actor;
+    }
+    if (options.admin) {
+      headers[ORGANIZER_INTERNAL_HEADERS.admin] = 'true';
+    }
     const response = await fetch(`${url.replace(/\/$/, '')}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${secret}`, 'x-organizer-owner': owner, 'Content-Type': 'application/json' },
+      headers,
       ...(body !== undefined && { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(path === '/event' ? 2000 : 120_000),
     });
@@ -192,6 +210,20 @@ export class OrganizerService extends BaseService {
       throw new HttpException(await response.text(), response.status);
     }
     return response.json();
+  }
+
+  /**
+   * Forward a global provider operation only after the native bridge has
+   * authenticated an administrator's session. The worker receives the owner
+   * identity for auditing and a separate actor/admin assertion; it must not
+   * infer administrator authority from the owner header.
+   */
+  adminForward<T = Record<string, unknown>>(auth: AuthDto, path: string, method = 'GET', body?: unknown): Promise<T> {
+    this.session(auth);
+    if (!auth.user.isAdmin) {
+      throw new ForbiddenException('Administrator session required');
+    }
+    return this.forward(auth.user.id, path, method, body, { actor: auth.user.id, admin: true });
   }
 
   session(auth: AuthDto) {

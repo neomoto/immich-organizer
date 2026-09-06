@@ -1,3 +1,23 @@
+import type {
+  ActivityPage,
+  KeeperCard,
+  KeeperContext,
+  KeeperMessageRequest,
+  OrganizerTask,
+  ProviderConnectionTestResponse,
+  ProviderSettingsStatus,
+  ProviderSettingsWrite,
+  SearchRequest,
+  SearchResponse,
+  Suggestion,
+  SuggestionListQuery,
+  SuggestionMutationRequest,
+  SuggestionMutationResponse,
+  TaskAssetsPage,
+} from './contracts';
+
+export * from './contracts';
+
 export interface AnalysisResult {
   caption: string;
   tags: string[];
@@ -76,7 +96,7 @@ export interface KeeperMessage {
   run: string;
   role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
-  message?: Record<string, unknown>;
+  message?: Record<string, unknown> & { context?: KeeperContext; cards?: KeeperCard[] };
   created_at: string;
 }
 
@@ -99,6 +119,8 @@ export interface KeeperRun {
   total_tool_calls: number;
   total_mutations: number;
   checkpoint: Record<string, unknown>;
+  context?: KeeperContext;
+  cards?: KeeperCard[];
   blocked_reason?: string | null;
   error?: string | null;
   created_at: string;
@@ -134,6 +156,91 @@ export interface KeeperPage<T> {
 export interface KeeperQueuedMessage {
   run: KeeperRun;
   message: KeeperMessage;
+}
+
+/** Additive family-library API calls. The corresponding worker routes are
+ * intentionally implemented by later backend tasks. */
+export function organizerSearch(body: SearchRequest, signal?: AbortSignal) {
+  return organizer<SearchResponse>('/search', body, 'POST', signal);
+}
+
+export function organizerSuggestions(query: SuggestionListQuery = {}, signal?: AbortSignal) {
+  const params = new URLSearchParams();
+  for (const key of ['cursor', 'limit', 'status', 'assetId', 'kind'] as const) {
+    const value = query[key];
+    if (value !== undefined) {
+      params.set(key, String(value));
+    }
+  }
+  return organizer<{ suggestions: Suggestion[]; nextCursor: string | null }>(
+    `/suggestions?${params}`,
+    undefined,
+    'GET',
+    signal,
+  );
+}
+
+export function organizerSuggestion(id: string, signal?: AbortSignal) {
+  return organizer<Suggestion>(`/suggestions/${id}`, undefined, 'GET', signal);
+}
+
+export function organizerAcceptSuggestion(id: string, body: SuggestionMutationRequest, signal?: AbortSignal) {
+  return organizer<SuggestionMutationResponse>(`/suggestions/${id}/accept`, body, 'POST', signal);
+}
+
+export function organizerDismissSuggestion(id: string, body: SuggestionMutationRequest, signal?: AbortSignal) {
+  return organizer<SuggestionMutationResponse>(`/suggestions/${id}/dismiss`, body, 'POST', signal);
+}
+
+export function organizerActivity(cursor?: string, limit = 50, signal?: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return organizer<ActivityPage>(`/activity?${params}`, undefined, 'GET', signal);
+}
+
+export function organizerTask(id: string, signal?: AbortSignal) {
+  return organizer<OrganizerTask>(`/tasks/${id}`, undefined, 'GET', signal);
+}
+
+export function organizerTaskAssets(id: string, cursor?: string, limit = 100, state?: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  if (state) {
+    params.set('state', state);
+  }
+  return organizer<TaskAssetsPage>(`/tasks/${id}/assets?${params}`, undefined, 'GET', signal);
+}
+
+export function organizerPauseTask(id: string, signal?: AbortSignal) {
+  return organizer<OrganizerTask>(`/tasks/${id}/pause`, {}, 'POST', signal);
+}
+
+export function organizerResumeTask(id: string, signal?: AbortSignal) {
+  return organizer<OrganizerTask>(`/tasks/${id}/resume`, {}, 'POST', signal);
+}
+
+export function keeperEnqueueContextualMessage(sessionId: string, body: KeeperMessageRequest, signal?: AbortSignal) {
+  return organizer<KeeperQueuedMessage>(`/keeper/sessions/${sessionId}/messages`, body, 'POST', signal);
+}
+
+export function organizerProviderSettings(signal?: AbortSignal) {
+  return organizer<ProviderSettingsStatus>('/admin/provider', undefined, 'GET', signal);
+}
+
+export function organizerUpdateProviderSettings(body: ProviderSettingsWrite, signal?: AbortSignal) {
+  return organizer<ProviderSettingsStatus>('/admin/provider', body, 'PUT', signal);
+}
+
+export function organizerTestProviderSettings(body: ProviderSettingsWrite, signal?: AbortSignal) {
+  return organizer<ProviderConnectionTestResponse>('/admin/provider/test', body, 'POST', signal);
+}
+
+export function organizerResetProviderSettings(signal?: AbortSignal) {
+  return organizer<ProviderSettingsStatus>('/admin/provider/reset', {}, 'POST', signal);
 }
 
 export function keeperSessions(cursor?: string, limit = 50, signal?: AbortSignal) {

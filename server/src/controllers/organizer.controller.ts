@@ -61,6 +61,123 @@ export class OrganizerController {
     return this.service.forward(auth.user.id, '/manifest', 'POST', body);
   }
 
+  /**
+   * Additive family-library routes. The worker implementations land in the
+   * later intelligence tasks; keeping the authenticated bridge here gives
+   * those implementations one stable native entry point.
+   */
+  @Post('search')
+  @Authenticated()
+  search(@Auth() auth: AuthDto, @Body() body: OrganizerBody) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, '/search', 'POST', body);
+  }
+
+  @Get('suggestions')
+  @Authenticated()
+  suggestions(@Auth() auth: AuthDto, @Query() query: Record<string, string>) {
+    this.service.session(auth);
+    const params = new URLSearchParams();
+    for (const key of ['cursor', 'limit', 'status', 'assetId', 'kind']) {
+      if (typeof query[key] === 'string') {
+        params.set(key, query[key]);
+      }
+    }
+    return this.service.forward(auth.user.id, `/suggestions?${params}`);
+  }
+
+  @Get('suggestions/:id')
+  @Authenticated()
+  suggestion(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/suggestions/${id}`);
+  }
+
+  @Post('suggestions/:id/accept')
+  @Authenticated()
+  acceptSuggestion(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto, @Body() body: OrganizerBody) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/suggestions/${id}/accept`, 'POST', body);
+  }
+
+  @Post('suggestions/:id/dismiss')
+  @Authenticated()
+  dismissSuggestion(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto, @Body() body: OrganizerBody) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/suggestions/${id}/dismiss`, 'POST', body);
+  }
+
+  @Get('activity')
+  @Authenticated()
+  activity(@Auth() auth: AuthDto, @Query() query: Record<string, string>) {
+    this.service.session(auth);
+    const params = new URLSearchParams();
+    for (const key of ['cursor', 'limit', 'kind', 'status']) {
+      if (typeof query[key] === 'string') {
+        params.set(key, query[key]);
+      }
+    }
+    return this.service.forward(auth.user.id, `/activity?${params}`);
+  }
+
+  @Get('tasks/:id')
+  @Authenticated()
+  task(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/tasks/${id}`);
+  }
+
+  @Get('tasks/:id/assets')
+  @Authenticated()
+  taskAssets(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto, @Query() query: Record<string, string>) {
+    this.service.session(auth);
+    const params = new URLSearchParams();
+    for (const key of ['cursor', 'limit', 'state']) {
+      if (typeof query[key] === 'string') {
+        params.set(key, query[key]);
+      }
+    }
+    return this.service.forward(auth.user.id, `/tasks/${id}/assets?${params}`);
+  }
+
+  @Post('tasks/:id/pause')
+  @Authenticated()
+  pauseTask(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/tasks/${id}/pause`, 'POST', {});
+  }
+
+  @Post('tasks/:id/resume')
+  @Authenticated()
+  resumeTask(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/tasks/${id}/resume`, 'POST', {});
+  }
+
+  @Get('admin/provider')
+  @Authenticated({ admin: true })
+  adminProvider(@Auth() auth: AuthDto) {
+    return this.service.adminForward(auth, '/admin/provider');
+  }
+
+  @Put('admin/provider')
+  @Authenticated({ admin: true })
+  updateAdminProvider(@Auth() auth: AuthDto, @Body() body: OrganizerBody) {
+    return this.service.adminForward(auth, '/admin/provider', 'PUT', body);
+  }
+
+  @Post('admin/provider/test')
+  @Authenticated({ admin: true })
+  testAdminProvider(@Auth() auth: AuthDto, @Body() body: OrganizerBody) {
+    return this.service.adminForward(auth, '/admin/provider/test', 'POST', body);
+  }
+
+  @Post('admin/provider/reset')
+  @Authenticated({ admin: true })
+  resetAdminProvider(@Auth() auth: AuthDto) {
+    return this.service.adminForward(auth, '/admin/provider/reset', 'POST', {});
+  }
+
   @Get('assets')
   @Authenticated()
   assets(@Auth() auth: AuthDto, @Query() query: Record<string, string>) {
