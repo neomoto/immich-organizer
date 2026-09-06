@@ -58,3 +58,10 @@ Its root process session is `44809`. The Playwright CLI browser session is `fami
 The synthetic account signed in through the UI and completed onboarding. The Photos page showed the synthetic image.
 A baseline screenshot is `output/playwright/navigation-baseline-desktop.png`.
 Local browser artifacts are excluded through `.git/info/exclude`. They contain synthetic data only.
+
+## Rebuild correction
+
+Root found that the server Dockerfile copies compiled artifacts without compiling source.
+The development launcher now compiles the SDKs, server, and web before its explicit backend rebuild.
+Its default landing page is now `/photos`. Shell syntax and local Compose checks passed.
+This edit did not restart either live frontend or rebuild a backend during task 05 implementation.

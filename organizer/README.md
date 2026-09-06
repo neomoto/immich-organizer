@@ -132,7 +132,7 @@ pnpm organizer:dev
 
 The launcher validates `organizer/compose.test.yaml`, starts the existing local images
 without rebuilding them, waits for `http://127.0.0.1:18283/api/server/ping`, and serves
-the Organize page at `http://127.0.0.1:3000/organize`. Vite binds only to loopback and
+the Photos page at `http://127.0.0.1:3000/photos`. Vite binds only to loopback and
 opens that page on macOS. The synthetic login is printed by the launcher:
 
 ```text
@@ -141,6 +141,7 @@ password: Synthetic-local-test-password!
 ```
 
 Use `./scripts/organizer-dev.sh --rebuild-backend` only after server or worker changes.
+This option compiles the SDKs, server, and web before building the images.
 The default start path does not rebuild Docker images. Check or stop the named local
 project without touching unrelated processes:
 

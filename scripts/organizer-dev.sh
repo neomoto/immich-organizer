@@ -8,7 +8,7 @@ COMPOSE_FILE="$REPO_ROOT/organizer/compose.test.yaml"
 PROJECT_NAME="immich-organizer-runtime-test"
 LOCAL_BACKEND="http://127.0.0.1:18283"
 NAS_BACKEND="http://192.168.4.81:2283"
-FRONTEND_URL="http://127.0.0.1:3000/organize"
+FRONTEND_URL="http://127.0.0.1:3000/photos"
 STATE_DIR="${TMPDIR:-/tmp}/immich-organizer-dev"
 PID_FILE="$STATE_DIR/vite.pid"
 MODE_FILE="$STATE_DIR/backend-mode"
@@ -273,7 +273,13 @@ start() {
   check_config
   if [ "$MODE" = local ]; then
     if [ "$REBUILD" -eq 1 ]; then
-      printf '%s\n' "organizer-dev: rebuilding local server and worker images"
+      printf '%s\n' "organizer-dev: compiling current sources before rebuilding local images"
+      (
+        cd "$REPO_ROOT"
+        pnpm_exec --filter @immich/sdk --filter @immich/plugin-sdk build
+        pnpm_exec --filter immich build
+        pnpm_exec --filter immich-web build
+      )
       (cd "$REPO_ROOT" && docker build -f organizer/Dockerfile -t immich-organizer-worker:test .)
       (cd "$REPO_ROOT" && docker build -f organizer/server.Dockerfile -t immich-organizer-server:test .)
     fi
