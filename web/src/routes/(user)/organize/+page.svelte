@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { onMount } from 'svelte';
   import UserPageLayout from '$lib/components/layouts/UserPageLayout.svelte';
   import AnalysisPanel from '$lib/components/organizer/AnalysisPanel.svelte';
@@ -12,6 +13,12 @@
     type QueuedRun,
   } from '$lib/components/organizer/api';
   import { getAllAlbums, type AlbumResponseDto } from '@immich/sdk';
+
+  const organizerTabs = ['Photos', 'Keeper', 'Events', 'History', 'Settings'] as const;
+  type OrganizerTab = (typeof organizerTabs)[number];
+  const requestedTab = page.url.searchParams.get('tab')?.toLowerCase();
+  const initialTab = organizerTabs.find((name) => name.toLowerCase() === requestedTab) ?? 'Photos';
+
   let albums = $state<AlbumResponseDto[]>([]),
     albumId = $state('');
   let status = $state<OrganizerStatus | null>(null),
@@ -33,7 +40,7 @@
     notice = $state(''),
     query = $state(''),
     selected = $state(''),
-    tab = $state('Photos'),
+    tab = $state<OrganizerTab>(initialTab),
     offset = $state(0),
     busy = $state(false);
   async function refresh() {
@@ -244,7 +251,7 @@
         {:else}<p class="mt-2 text-sm">No runs yet. Start with the read-only pilot.</p>{/each}
       </details>
       <nav class="mb-6 flex gap-5 border-b border-immich-primary/20 pb-3" aria-label="Organizer sections">
-        {#each ['Photos', 'Keeper', 'Events', 'History', 'Settings'] as name (name)}<button
+        {#each organizerTabs as name (name)}<button
             type="button"
             class:text-immich-primary={tab === name}
             aria-current={tab === name ? 'page' : undefined}

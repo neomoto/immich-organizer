@@ -50,3 +50,11 @@ Vite reported ready at `http://127.0.0.1:3000/organize` in root process session 
 The proxy target is `http://192.168.4.81:2283`. The NAS API ping succeeded.
 This launcher did not change Organizer settings or start local Compose services.
 Use existing NAS login for visual evaluation. Keep automated mutations on the synthetic stack.
+
+## Synthetic browser runtime
+
+The root started a second Vite process on `http://127.0.0.1:3001`, with `IMMICH_SERVER_URL=http://127.0.0.1:18283`.
+Its root process session is `44809`. The Playwright CLI browser session is `family-review`, owned by the root.
+The synthetic account signed in through the UI and completed onboarding. The Photos page showed the synthetic image.
+A baseline screenshot is `output/playwright/navigation-baseline-desktop.png`.
+Local browser artifacts are excluded through `.git/info/exclude`. They contain synthetic data only.

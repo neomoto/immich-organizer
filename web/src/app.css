@@ -71,17 +71,80 @@
 }
 
 @layer base {
-  :root {
+  :root,
+  .light {
+    /* Family library surfaces and sage accent. */
+    --family-surface: #f5f3ed;
+    --family-surface-raised: #fffdf8;
+    --family-surface-muted: #ebeae1;
+    --family-ink: #2a302b;
+    --family-ink-muted: #687168;
+    --family-sage: #7b9279;
+    --family-sage-strong: #4f6b55;
+    --family-sage-wash: #dfe9dc;
+    --family-border: #d6ddd4;
+    --family-focus: #3f684b;
+    --family-danger: #b24a42;
+
+    --immich-ui-primary-50: #f0f4ee;
+    --immich-ui-primary-100: #e2ebdf;
+    --immich-ui-primary-200: #cad9c6;
+    --immich-ui-primary-300: #b0c6ad;
+    --immich-ui-primary-400: #8fa88f;
+    --immich-ui-primary-500: #637e67;
+    --immich-ui-primary-600: #536b58;
+    --immich-ui-primary-700: #445948;
+    --immich-ui-primary-800: #364839;
+    --immich-ui-primary-900: #29382c;
+    --immich-ui-primary-950: #1e2a20;
+    --immich-ui-light: var(--family-surface-raised);
+    --immich-ui-dark: var(--family-ink);
+    --immich-ui-muted: var(--family-ink-muted);
+    --immich-ui-gray: var(--family-surface-muted);
+    --immich-ui-default-border: var(--family-border);
+
     /* light */
-    --immich-primary: 66 80 175;
-    --immich-bg: 255 255 255;
-    --immich-fg: 0 0 0;
+    --immich-primary: 99 126 103;
+    --immich-bg: 245 243 237;
+    --immich-fg: 42 48 43;
 
     /* dark */
-    --immich-dark-primary: 172 203 250;
-    --immich-dark-bg: 10 10 10;
-    --immich-dark-fg: 229 231 235;
-    --immich-dark-gray: 33 33 33;
+    --immich-dark-primary: 184 207 181;
+    --immich-dark-bg: 25 30 26;
+    --immich-dark-fg: 235 238 231;
+    --immich-dark-gray: 50 58 50;
+  }
+
+  :root.dark,
+  .dark {
+    --family-surface: #191e1a;
+    --family-surface-raised: #222922;
+    --family-surface-muted: #2d362d;
+    --family-ink: #ebeee7;
+    --family-ink-muted: #b5c0b4;
+    --family-sage: #9ab69a;
+    --family-sage-strong: #bdd4b9;
+    --family-sage-wash: #314334;
+    --family-border: #435044;
+    --family-focus: #c1dfbd;
+    --family-danger: #f0a39c;
+
+    --immich-ui-primary-50: #1e2a20;
+    --immich-ui-primary-100: #29382c;
+    --immich-ui-primary-200: #364839;
+    --immich-ui-primary-300: #445948;
+    --immich-ui-primary-400: #637e67;
+    --immich-ui-primary-500: #b8cfb5;
+    --immich-ui-primary-600: #c5d9c1;
+    --immich-ui-primary-700: #d1e1ce;
+    --immich-ui-primary-800: #dce8d9;
+    --immich-ui-primary-900: #e5eee2;
+    --immich-ui-primary-950: #edf4ea;
+    --immich-ui-light: var(--family-surface-raised);
+    --immich-ui-dark: var(--family-ink);
+    --immich-ui-muted: var(--family-ink-muted);
+    --immich-ui-gray: var(--family-surface-muted);
+    --immich-ui-default-border: var(--family-border);
   }
 
   button:not(:disabled),
@@ -152,6 +215,8 @@
 
   body {
     margin: 0;
+    overflow-x: hidden;
+    background: var(--family-surface);
     color: var(--immich-ui-dark);
   }
 
@@ -162,6 +227,27 @@
   input:focus-visible {
     outline-offset: 0px !important;
     outline: none !important;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role='button']:focus-visible {
+    outline: 0.15rem solid var(--family-focus) !important;
+    outline-offset: 0.1rem !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      scroll-behavior: auto !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 
   .text-white-shadow {

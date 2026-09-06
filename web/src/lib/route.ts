@@ -53,6 +53,10 @@ export const Route = {
   viewAlbumAsset: ({ albumId, assetId }: { albumId: string; assetId: string }) =>
     `/albums/${albumId}/photos/${assetId}`,
 
+  // family library
+  collections: () => '/collections',
+  activity: () => '/activity',
+
   // buy
   buy: () => '/buy',
 
@@ -107,6 +111,9 @@ export const Route = {
     const query = Object.keys(metadata).length === 0 ? undefined : JSON.stringify(metadata);
     return `/search` + asQueryString({ query });
   },
+
+  // family organizer
+  organize: (params?: { tab?: string }) => '/organize' + asQueryString(params),
 
   // sharing
   sharing: () => '/sharing',

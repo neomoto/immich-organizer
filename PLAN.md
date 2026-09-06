@@ -1,5 +1,12 @@
 # Immich, redesigned around an intelligent family photo library
 
+## Current scope update
+
+The user prioritizes desktop web and uses the native client for mobile.
+Do not spend further time on mobile-web layout or mobile visual testing.
+Preserve the mobile code already present. Native client compatibility remains required.
+This update overrides the mobile-web work and verification items in the original plan below.
+
 ## Product direction
 
 Create a complete responsive web experience: photo-first, warm, and simple enough for everyday family use. Keep Immich’s storage, accounts, uploads, mobile compatibility, and sharing foundation; rebuild the main web interface and integrate AI throughout it.

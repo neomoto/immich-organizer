@@ -5,6 +5,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { clickOutside } from '$lib/actions/click-outside';
+  import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
   import NotificationPanel from '$lib/components/shared-components/navigation-bar/NotificationPanel.svelte';
   import SearchBar from '$lib/components/shared-components/search-bar/SearchBar.svelte';
   import SkipLink from '$lib/elements/SkipLink.svelte';
@@ -97,7 +98,7 @@
             icon={mdiMagnify}
             href={Route.search()}
             id="search-button"
-            class="sm:hidden"
+            class="hidden md:flex"
             aria-label={$t('go_to_search')}
           />
         {/if}
@@ -125,9 +126,16 @@
           />
         {/if}
 
-        <ThemeButton />
+        {#if !page.url.pathname.includes('/admin')}
+          <GlobalKeeperAction />
+        {/if}
+
+        <div class="hidden md:block">
+          <ThemeButton />
+        </div>
 
         <div
+          class="hidden md:block"
           use:clickOutside={{
             onOutclick: () => (shouldShowNotificationPanel = false),
             onEscape: () => (shouldShowNotificationPanel = false),
@@ -158,7 +166,9 @@
           {/if}
         </div>
 
-        <ActionButton action={Cast} />
+        <div class="hidden md:block">
+          <ActionButton action={Cast} />
+        </div>
 
         <div
           use:clickOutside={{
@@ -185,3 +195,26 @@
     </div>
   </div>
 </nav>
+
+<style>
+  @media (max-width: 767px) {
+    #dashboard-navbar > div {
+      grid-template-columns: 3.5rem minmax(0, 1fr);
+      padding-inline: 0.25rem;
+    }
+
+    #dashboard-navbar > div > div:first-child {
+      margin-inline: 0.25rem;
+    }
+
+    #dashboard-navbar > div > div:last-child {
+      min-width: 0;
+      padding-inline-end: 0.25rem;
+    }
+
+    #dashboard-navbar section {
+      min-width: 0;
+      gap: 0.1rem;
+    }
+  }
+</style>
