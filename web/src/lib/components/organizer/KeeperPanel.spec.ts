@@ -1,7 +1,10 @@
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
+import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
 import KeeperPanel from './KeeperPanel.svelte';
 import {
   keeperCreateSession,
+  keeperEnqueueContextualMessage,
+  keeperEnqueueLegacyMessage,
   keeperEnqueueMessage,
   keeperEvents,
   keeperMessages,
@@ -12,12 +15,15 @@ import {
   keeperSessionRuns,
   keeperSetSchedule,
   keeperStop,
+  OrganizerRequestError,
   type KeeperRun,
 } from './api';
 
 vi.mock('./api', async (original) => ({
   ...(await original<typeof import('./api')>()),
   keeperCreateSession: vi.fn(),
+  keeperEnqueueContextualMessage: vi.fn(),
+  keeperEnqueueLegacyMessage: vi.fn(),
   keeperEnqueueMessage: vi.fn(),
   keeperEvents: vi.fn(),
   keeperMessages: vi.fn(),
@@ -60,14 +66,60 @@ const run: KeeperRun = {
 };
 
 function setup() {
+  familyKeeperStore.updateContext({
+    currentAssetId: undefined,
+    selectedAssetIds: [],
+    album: undefined,
+    search: undefined,
+  });
+  familyKeeperStore.setActiveSession('');
+  familyKeeperStore.setDraft('');
   vi.mocked(keeperSessions).mockResolvedValue({ sessions: [session], nextCursor: null });
   vi.mocked(keeperSchedule).mockResolvedValue({ enabled: false, hour: 3, time_zone: 'UTC' });
   vi.mocked(keeperMessages).mockResolvedValue({ messages: [], nextCursor: null });
   vi.mocked(keeperSessionRuns).mockResolvedValue({ runs: [run], nextCursor: null });
-  vi.mocked(keeperEvents).mockResolvedValue({ events: [{ seq: 1, run: run.id, type: 'run.checkpoint', data: {}, created_at: '2026-01-01T00:00:00.000Z' }], nextCursor: null });
+  vi.mocked(keeperEvents).mockResolvedValue({
+    events: [{ seq: 1, run: run.id, type: 'run.checkpoint', data: {}, created_at: '2026-01-01T00:00:00.000Z' }],
+    nextCursor: null,
+  });
   vi.mocked(keeperRun).mockResolvedValue(run);
   vi.mocked(keeperCreateSession).mockResolvedValue({ ...session, id: 'session-two', title: 'New keeper' });
-  vi.mocked(keeperEnqueueMessage).mockResolvedValue({ run, message: { seq: 2, id: 'message-one', session: session.id, run: run.id, role: 'user', content: 'Hello', created_at: '2026-01-01T00:00:00.000Z' } });
+  vi.mocked(keeperEnqueueMessage).mockResolvedValue({
+    run,
+    message: {
+      seq: 2,
+      id: 'message-one',
+      session: session.id,
+      run: run.id,
+      role: 'user',
+      content: 'Hello',
+      created_at: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  vi.mocked(keeperEnqueueContextualMessage).mockResolvedValue({
+    run,
+    message: {
+      seq: 2,
+      id: 'message-one',
+      session: session.id,
+      run: run.id,
+      role: 'user',
+      content: 'Hello',
+      created_at: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  vi.mocked(keeperEnqueueLegacyMessage).mockResolvedValue({
+    run,
+    message: {
+      seq: 2,
+      id: 'message-one',
+      session: session.id,
+      run: run.id,
+      role: 'user',
+      content: 'Hello',
+      created_at: '2026-01-01T00:00:00.000Z',
+    },
+  });
   vi.mocked(keeperStop).mockResolvedValue({ ...run, status: 'stopped' });
   vi.mocked(keeperResume).mockResolvedValue({ ...run, status: 'queued', blocked_reason: null });
   vi.mocked(keeperSetSchedule).mockResolvedValue({ enabled: true, hour: 3, time_zone: 'UTC' });
@@ -79,32 +131,93 @@ describe('KeeperPanel', () => {
     setup();
   });
 
-  it('shows persistent sessions and queues a message with background continuation text', async () => {
+  it('shows persistent sessions and queues a message with plain continuation text', async () => {
     const view = render(KeeperPanel);
     await view.findByRole('button', { name: 'Archive keeper' });
     const input = view.getByLabelText('Message Keeper');
     await fireEvent.input(input, { target: { value: 'Hello Keeper' } });
     await fireEvent.click(view.getByRole('button', { name: 'Send' }));
-    await waitFor(() => expect(keeperEnqueueMessage).toHaveBeenCalledWith(session.id, 'Hello Keeper', expect.anything()));
-    expect(await view.findByText(/continues in the worker/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(keeperEnqueueMessage).toHaveBeenCalledWith(session.id, 'Hello Keeper', expect.anything()),
+    );
+    expect(await view.findByText(/keep working if you close this panel/)).toBeInTheDocument();
+    expect(view.queryByText(/worker|checkpoint|bounded slice/i)).not.toBeInTheDocument();
   });
 
   it('shows quota/checkpoint state and supports stop then resume', async () => {
     const view = render(KeeperPanel);
-    expect(await view.findByText(/Waiting for the daily model quota/)).toBeInTheDocument();
-    expect(view.getByText(/Checkpoint saved/)).toBeInTheDocument();
+    expect(await view.findByText(/waiting for today’s review limit/)).toBeInTheDocument();
+    expect(view.getByText(/Keeper saved its progress/)).toBeInTheDocument();
     await fireEvent.click(view.getByRole('button', { name: 'Stop' }));
     await waitFor(() => expect(keeperStop).toHaveBeenCalledWith(run.id));
     await fireEvent.click(view.getByRole('button', { name: 'Resume' }));
     await waitFor(() => expect(keeperResume).toHaveBeenCalledWith(run.id));
   });
 
-  it('exposes the NAS-local three o’clock schedule control', async () => {
+  it('exposes the server-local three o’clock schedule control', async () => {
     const view = render(KeeperPanel);
     const schedule = await view.findByRole('region', { name: 'Keeper schedule' });
-    expect(schedule).toHaveTextContent('Start hour (NAS time)');
+    expect(schedule).toHaveTextContent('Start hour (server local time)');
     expect(schedule.querySelector('input[type="number"]')).toHaveValue(3);
     await fireEvent.click(view.getByRole('checkbox', { name: 'Enable' }));
     await waitFor(() => expect(keeperSetSchedule).toHaveBeenCalledWith({ enabled: true, hour: 3, timeZone: 'UTC' }));
+  });
+
+  it('sends the current library context when the server accepts family messages', async () => {
+    familyKeeperStore.updateContext({
+      currentAssetId: 'asset-current',
+      selectedAssetIds: ['asset-selected'],
+      album: { id: 'album-one', title: 'Birthday' },
+      search: { query: 'birthday' },
+    });
+    const view = render(KeeperPanel);
+    await view.findByRole('button', { name: 'Archive keeper' });
+    await fireEvent.input(view.getByLabelText('Message Keeper'), { target: { value: 'Group these photos' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Send' }));
+    await waitFor(() =>
+      expect(keeperEnqueueContextualMessage).toHaveBeenCalledWith(
+        session.id,
+        {
+          content: 'Group these photos',
+          assetIds: ['asset-selected', 'asset-current'],
+          context: familyKeeperStore.context,
+        },
+        expect.anything(),
+      ),
+    );
+    expect(familyKeeperStore.contextDelivery).toBe('accepted');
+  });
+
+  it('requires an explicit unscoped send when legacy servers cannot carry album/search context', async () => {
+    familyKeeperStore.updateContext({ album: { id: 'album-one', title: 'Birthday' }, search: { query: 'birthday' } });
+    vi.mocked(keeperEnqueueContextualMessage).mockRejectedValueOnce(
+      new OrganizerRequestError('Invalid keeper message', 400),
+    );
+    const view = render(KeeperPanel);
+    await view.findByRole('button', { name: 'Archive keeper' });
+    await fireEvent.input(view.getByLabelText('Message Keeper'), { target: { value: 'Organize these' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Send' }));
+    expect(await view.findByTestId('keeper-legacy-context-choice')).toBeInTheDocument();
+    expect(keeperEnqueueLegacyMessage).not.toHaveBeenCalled();
+    await fireEvent.click(view.getByRole('button', { name: 'Send without context' }));
+    await waitFor(() =>
+      expect(keeperEnqueueLegacyMessage).toHaveBeenCalledWith(
+        session.id,
+        { content: 'Organize these' },
+        expect.anything(),
+      ),
+    );
+    expect(view.getByText(/Sent without album or search context/)).toBeInTheDocument();
+  });
+
+  it('does not retry legacy chat after a network or provider failure', async () => {
+    familyKeeperStore.updateContext({ currentAssetId: 'asset-current' });
+    vi.mocked(keeperEnqueueContextualMessage).mockRejectedValueOnce(new Error('network unavailable'));
+    const view = render(KeeperPanel);
+    await view.findByRole('button', { name: 'Archive keeper' });
+    await fireEvent.input(view.getByLabelText('Message Keeper'), { target: { value: 'Inspect this photo' } });
+    await fireEvent.click(view.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('network unavailable'));
+    expect(keeperEnqueueLegacyMessage).not.toHaveBeenCalled();
   });
 });

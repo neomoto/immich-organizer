@@ -4,11 +4,14 @@ Source: [PLAN.md](../../PLAN.md).
 
 Each row requires direct evidence from the final implementation. A passing earlier release does not prove these requirements.
 
+Scope update: the user deferred mobile-web layout and visual testing because the native client covers mobile.
+Desktop interaction checks and native API compatibility remain required. Existing mobile code stays in place.
+
 | Requirement | Tasks | Required evidence | State |
 | --- | --- | --- | --- |
 | Pilot contains 200 visible assets after companion repair | 01 | Live counts, preview results, and read-only policy snapshot | pending |
-| Five destinations and global Keeper | 03, 04 | Desktop and phone navigation walkthroughs | pending |
-| Warm light and matching dark themes | 03, 13 | Rendered desktop and phone views in both themes | pending |
+| Five destinations and global Keeper | 03, 04 | Desktop navigation walkthroughs | task 03 shell verified; global context pending |
+| Warm light and matching dark themes | 03, 13 | Rendered desktop views in both themes | task 03 verified; final regression pending |
 | Fast Photos without an LLM | 04, 13 | Large-library scrolling and provider-unavailable load measurements | pending |
 | Memories, events, date navigation, selection, and favorites | 04, 13 | Functional walkthrough and relevant regressions | pending |
 | Uploads, thumbnails, Live Photos, and video playback | 04, 13, 15 | Synthetic upload and playback results plus deployment smoke | pending |
@@ -37,7 +40,7 @@ Each row requires direct evidence from the final implementation. A passing earli
 | Administrator can configure both provider modes | 08, 12, 13 | Direct API and Coding Plan text/Vision MCP tests | pending |
 | Credentials are encrypted and write-only | 08, 12, 13 | Storage inspection and response/log redaction tests | pending |
 | Saved settings override environment defaults and can reset | 08, 12, 13 | Override, connection test, usage, and reset tests | pending |
-| Keyboard, focus restoration, touch targets, and reduced motion | 03, 04, 13 | Accessibility tests and rendered interaction evidence | pending |
+| Keyboard, focus restoration, and reduced motion | 03, 04, 13 | Desktop accessibility tests and rendered interaction evidence | task 03 focus verified; final regression pending |
 | Deep links, secondary tools, and native API compatibility | 03, 13, 15 | Route smoke tests and native compatibility evidence | pending |
 | Published source matches pullable server and worker images | 14 | Source SHA, successful CI, image digests, and pull results | pending |
 | Deployment uses verified backups and preserves private libraries | 15 | Backup verification, deployed digests, health, and access tests | pending |

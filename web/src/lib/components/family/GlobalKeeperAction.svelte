@@ -13,6 +13,8 @@
   size="small"
   class="family-keeper-action hidden sm:inline-flex"
   aria-label="Open Keeper"
+  aria-controls="keeper-panel"
+  aria-expanded={familyKeeperStore.isOpen}
   onclick={(event: MouseEvent) => {
     event.preventDefault();
     openKeeper();
@@ -26,6 +28,8 @@
   shape="round"
   class="family-keeper-action sm:hidden"
   aria-label="Open Keeper"
+  aria-controls="keeper-panel"
+  aria-expanded={familyKeeperStore.isOpen}
   title="Open Keeper"
   onclick={(event: MouseEvent) => {
     event.preventDefault();

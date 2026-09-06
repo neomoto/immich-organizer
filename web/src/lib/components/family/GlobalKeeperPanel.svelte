@@ -2,11 +2,59 @@
   import { clickOutside } from '$lib/actions/click-outside';
   import { focusTrap } from '$lib/actions/focus-trap';
   import KeeperPanel from '$lib/components/organizer/KeeperPanel.svelte';
+  import { mediaQueryManager } from '$lib/stores/media-query-manager.svelte';
   import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import { IconButton } from '@immich/ui';
   import { mdiClose } from '@mdi/js';
+  import { tick } from 'svelte';
 
   const closeKeeper = () => familyKeeperStore.close();
+
+  const handleOutside = () => {
+    // Desktop uses a live side panel so the family can keep browsing. The
+    // mobile sheet retains its modal outside-click behavior.
+    if (mediaQueryManager.maxMd) {
+      closeKeeper();
+    }
+  };
+
+  const handleWindowKeydown = (event: KeyboardEvent) => {
+    if (!(familyKeeperStore.isOpen && event.key === 'Escape')) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    closeKeeper();
+  };
+
+  $effect(() => {
+    if (!familyKeeperStore.isOpen) {
+      return;
+    }
+    // Close Keeper before the underlying Search or viewer shortcut runs.
+    addEventListener('keydown', handleWindowKeydown, { capture: true });
+    return () => removeEventListener('keydown', handleWindowKeydown, { capture: true });
+  });
+
+  let panelElement = $state<HTMLElement>();
+
+  $effect(() => {
+    if (!familyKeeperStore.isOpen || mediaQueryManager.maxMd || !panelElement) {
+      return;
+    }
+    void tick().then(() => {
+      if (familyKeeperStore.isOpen && !mediaQueryManager.maxMd) {
+        panelElement?.querySelector<HTMLElement>('button, textarea, input')?.focus();
+      }
+    });
+  });
+
+  $effect(() => {
+    const reserveDesktopSpace = familyKeeperStore.isOpen && !mediaQueryManager.maxMd;
+    document.body.classList.toggle('family-keeper-open', reserveDesktopSpace);
+    return () => document.body.classList.remove('family-keeper-open');
+  });
 </script>
 
 {#if familyKeeperStore.isOpen}
@@ -15,10 +63,12 @@
       id="keeper-panel"
       class="family-keeper-panel"
       open
-      aria-modal="true"
+      tabindex="-1"
+      bind:this={panelElement}
+      aria-modal={mediaQueryManager.maxMd ? 'true' : undefined}
       aria-labelledby="family-keeper-title"
-      use:clickOutside={{ onOutclick: closeKeeper, onEscape: closeKeeper }}
-      use:focusTrap={{ active: familyKeeperStore.isOpen }}
+      use:clickOutside={{ onOutclick: handleOutside, onEscape: closeKeeper }}
+      use:focusTrap={{ active: familyKeeperStore.isOpen && mediaQueryManager.maxMd }}
     >
       <header class="family-keeper-panel__header">
         <div>
@@ -53,7 +103,8 @@
     inset: 0;
     display: flex;
     justify-content: flex-end;
-    background: color-mix(in srgb, var(--family-ink) 30%, transparent);
+    background: transparent;
+    pointer-events: none;
   }
 
   .family-keeper-panel {
@@ -70,6 +121,7 @@
     padding: 0;
     background: var(--family-surface);
     color: var(--family-ink);
+    pointer-events: auto;
     box-shadow: -1rem 0 3rem color-mix(in srgb, var(--family-ink) 14%, transparent);
   }
 
@@ -120,6 +172,8 @@
   @media (max-width: 767px) {
     .family-keeper-overlay {
       align-items: flex-end;
+      background: color-mix(in srgb, var(--family-ink) 30%, transparent);
+      pointer-events: auto;
     }
 
     .family-keeper-panel {
@@ -127,6 +181,21 @@
       height: 100dvh;
       max-height: 100dvh;
       border-radius: 0;
+    }
+  }
+
+  @media (min-width: 768px) {
+    :global(body.family-keeper-open) {
+      padding-inline-end: min(38rem, 100vw);
+    }
+
+    :global(body.family-keeper-open #immich-asset-viewer),
+    :global(body.family-keeper-open [data-family-search-controls]) {
+      width: calc(100vw - min(38rem, 100vw));
+    }
+
+    .family-keeper-panel :global([data-focus-trap]) {
+      display: none;
     }
   }
 </style>

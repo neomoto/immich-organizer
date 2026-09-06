@@ -9,6 +9,7 @@ export type AssetMultiSelectOptions = {
 };
 export class AssetMultiSelectManager {
   #selectedMap = new SvelteMap<string, TimelineAsset>();
+  #navigationSelection: TimelineAsset[] = [];
 
   selectAll = $state(false);
   startAsset = $state<TimelineAsset | null>(null);
@@ -36,7 +37,7 @@ export class AssetMultiSelectManager {
   constructor(options?: AssetMultiSelectOptions) {
     const { resetOnNavigate = false } = options ?? {};
     if (resetOnNavigate) {
-      this.#unsubscribe = eventManager.on({ AppNavigate: () => this.clear() });
+      this.#unsubscribe = eventManager.on({ AppNavigate: () => this.clear({ preserveForNavigation: true }) });
     }
   }
 
@@ -59,6 +60,7 @@ export class AssetMultiSelectManager {
   }
 
   selectAsset(asset: TimelineAsset) {
+    this.#navigationSelection = [];
     this.#selectedMap.set(asset.id, asset);
   }
 
@@ -69,6 +71,7 @@ export class AssetMultiSelectManager {
   }
 
   removeAssetFromMultiselectGroup(assetId: string) {
+    this.#navigationSelection = [];
     this.#selectedMap.delete(assetId);
   }
 
@@ -92,7 +95,14 @@ export class AssetMultiSelectManager {
     this.candidates = [];
   }
 
-  clear() {
+  takeNavigationSelection() {
+    const selection = this.#navigationSelection;
+    this.#navigationSelection = [];
+    return selection;
+  }
+
+  clear(options: { preserveForNavigation?: boolean } = {}) {
+    this.#navigationSelection = options.preserveForNavigation ? this.assets : [];
     this.selectAll = false;
 
     // Multi-selection

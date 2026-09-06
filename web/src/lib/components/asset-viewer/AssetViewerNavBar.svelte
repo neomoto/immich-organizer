@@ -1,5 +1,6 @@
 <script lang="ts">
   import ActionMenuItem from '$lib/components/ActionMenuItem.svelte';
+  import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
   import type { OnAction, PreAction } from '$lib/components/asset-viewer/actions/action';
   import ArchiveAction from '$lib/components/asset-viewer/actions/ArchiveAction.svelte';
   import DeleteAction from '$lib/components/asset-viewer/actions/DeleteAction.svelte';
@@ -104,6 +105,9 @@
       </Tooltip>
     {/if}
     <ActionButton action={Cast} />
+    {#if !sharedLink}
+      <GlobalKeeperAction />
+    {/if}
     <ActionButton action={Actions.Share} />
     <ActionButton action={Actions.Offline} />
     <ActionButton action={Actions.ZoomIn} />

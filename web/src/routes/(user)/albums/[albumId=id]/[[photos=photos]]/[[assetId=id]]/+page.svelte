@@ -6,6 +6,7 @@
   import AlbumSummary from '$lib/components/album-page/AlbumSummary.svelte';
   import ActivityStatus from '$lib/components/asset-viewer/ActivityStatus.svelte';
   import ActivityViewer from '$lib/components/asset-viewer/ActivityViewer.svelte';
+  import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
   import HeaderActionButton from '$lib/components/HeaderActionButton.svelte';
   import OnEvents from '$lib/components/OnEvents.svelte';
   import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
@@ -30,6 +31,7 @@
   import { authManager } from '$lib/managers/auth-manager.svelte';
   import { eventManager } from '$lib/managers/event-manager.svelte';
   import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
+  import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import { TimelineManager } from '$lib/managers/timeline-manager/timeline-manager.svelte';
   import type { TimelineAsset } from '$lib/managers/timeline-manager/types';
   import { Route } from '$lib/route';
@@ -60,7 +62,7 @@
     mdiPlus,
     mdiPresentationPlay,
   } from '@mdi/js';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { t } from 'svelte-i18n';
   import { fly } from 'svelte/transition';
   import type { PageData } from './$types';
@@ -259,6 +261,19 @@
   );
   const isEditor = $derived(isAlbumEditor(album));
 
+
+  $effect(() => {
+    const selectedAssets =
+      viewMode === AlbumPageViewMode.SELECT_ASSETS ? timelineMultiSelectManager.assets : assetMultiSelectManager.assets;
+    const currentAssetId = assetViewerManager.isViewing ? assetViewerManager.asset?.id : undefined;
+    untrack(() =>
+      familyKeeperStore.updateContext({
+        album: { id: album.id, title: album.albumName },
+        currentAssetId,
+        selectedAssetIds: selectedAssets.map(({ id }) => id),
+      }),
+    );
+  });
   const isSelectionMode = $derived(
     viewMode === AlbumPageViewMode.SELECT_ASSETS ? true : viewMode === AlbumPageViewMode.SELECT_THUMBNAIL,
   );
@@ -496,6 +511,7 @@
         <ControlAppBar backIcon={mdiArrowLeft} onClose={() => goto(Route.albums())}>
           {#snippet trailing()}
             <ActionButton action={Cast} />
+            <GlobalKeeperAction />
 
             {#if isEditor}
               <IconButton

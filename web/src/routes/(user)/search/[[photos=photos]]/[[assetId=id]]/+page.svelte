@@ -2,6 +2,7 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import ActionMenuItem from '$lib/components/ActionMenuItem.svelte';
+  import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
   import OnEvents from '$lib/components/OnEvents.svelte';
   import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
   import ControlAppBar from '$lib/components/shared-components/ControlAppBar.svelte';
@@ -20,6 +21,7 @@
   import { assetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
   import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
   import { searchManager } from '$lib/managers/search-manager.svelte';
+  import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import type { Viewport } from '$lib/managers/timeline-manager/types';
   import { Route } from '$lib/route';
   import { getAssetBulkActions } from '$lib/services/asset.service';
@@ -65,6 +67,80 @@
   let smartSearchEnabled = $derived(featureFlagsManager.value.smartSearch);
   let terms = $derived<SearchTerms>(searchQuery ? JSON.parse(searchQuery) : {});
   let searchTermKeys = $derived(getObjectKeys(terms));
+  let hadSearchSelection = false;
+
+  function getKeeperSearchContext() {
+    const source = terms as Record<string, unknown>;
+    const filters: import('$lib/components/organizer/contracts').SearchFilters = {};
+    const rawSearchNotes: string[] = [];
+    const takenAfter = typeof source.takenAfter === 'string' ? source.takenAfter : undefined;
+    const takenBefore = typeof source.takenBefore === 'string' ? source.takenBefore : undefined;
+    const isDateOnly = (value: string | undefined): value is string => !!value && /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (isDateOnly(takenAfter) && isDateOnly(takenBefore)) {
+      filters.date = { from: takenAfter, to: takenBefore, precision: 'range' };
+    } else {
+      if (takenAfter) {
+        rawSearchNotes.push(`taken after ${takenAfter}`);
+      }
+      if (takenBefore) {
+        rawSearchNotes.push(`taken before ${takenBefore}`);
+      }
+    }
+    if (typeof source.city === 'string' || typeof source.state === 'string' || typeof source.country === 'string') {
+      const location = [source.city, source.state, source.country]
+        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+        .join(', ');
+      if (location) {
+        filters.location = location;
+      }
+    }
+    if (Array.isArray(source.albumIds)) {
+      const albumIds = source.albumIds.filter((value): value is string => typeof value === 'string');
+      if (albumIds.length > 0) {
+        filters.albumIds = albumIds;
+      }
+    }
+    if (Array.isArray(source.personIds)) {
+      const personIds = source.personIds.filter((value): value is string => typeof value === 'string');
+      if (personIds.length > 0) {
+        filters.personIds = personIds;
+      }
+    }
+    if (Array.isArray(source.tagIds)) {
+      const tagIds = source.tagIds.filter((value): value is string => typeof value === 'string');
+      if (tagIds.length > 0) {
+        filters.tagIds = tagIds;
+      }
+    }
+    if (source.type === 'IMAGE' || source.type === 'VIDEO') {
+      filters.mediaType = source.type;
+    }
+    if (typeof source.isFavorite === 'boolean') {
+      filters.favorite = source.isFavorite;
+    }
+    return {
+      ...(typeof source.query === 'string' && source.query && { query: [source.query, ...rawSearchNotes].join(' ') }),
+      ...(typeof source.query !== 'string' && rawSearchNotes.length > 0 && { query: rawSearchNotes.join(' ') }),
+      ...(Object.keys(filters).length > 0 && { filters }),
+    };
+  }
+
+  $effect(() => {
+    const selectedAssets = assetMultiSelectManager.assets;
+    const navigationSelection = selectedAssets.length > 0 ? [] : assetMultiSelectManager.takeNavigationSelection();
+    const selectedAssetIds = (selectedAssets.length > 0 ? selectedAssets : navigationSelection).map(({ id }) => id);
+    if (selectedAssetIds.length > 0) {
+      hadSearchSelection = true;
+    }
+    const search = getKeeperSearchContext();
+    const currentAssetId = page.params.assetId;
+    const contextPatch = {
+      ...(currentAssetId && { currentAssetId }),
+      search: Object.keys(search).length > 0 ? search : undefined,
+      ...((selectedAssetIds.length > 0 || hadSearchSelection) && { selectedAssetIds }),
+    };
+    untrack(() => familyKeeperStore.updateContext(contextPatch));
+  });
 
   $effect(() => {
     // we want this to *only* be reactive on `terms`
@@ -339,7 +415,7 @@
 
   <section>
     {#if assetMultiSelectManager.selectionActive}
-      <div class="fixed inset-s-0 top-0 z-2 w-full">
+      <div class="fixed inset-s-0 top-0 z-2 w-full" data-family-search-controls>
         <AssetSelectControlBar>
           {@const Actions = getAssetBulkActions($t)}
           <CommandPaletteDefaultProvider name={$t('assets')} actions={Object.values(Actions)} />
@@ -388,8 +464,11 @@
         </AssetSelectControlBar>
       </div>
     {:else}
-      <div class="fixed inset-s-0 top-0 z-2 w-full">
+      <div class="fixed inset-s-0 top-0 z-2 w-full" data-family-search-controls>
         <ControlAppBar onClose={() => goto(previousRoute)} backIcon={mdiArrowLeft}>
+          {#snippet trailing()}
+            <GlobalKeeperAction />
+          {/snippet}
           <div class="mx-auto w-full max-w-2xl pe-2">
             <SearchBar grayTheme={false} />
           </div>

@@ -72,7 +72,7 @@ export interface Event {
   id: string;
   album?: string;
   title: string;
-  data: Pick<AnalysisResult, 'date' | 'location'>;
+  data: Pick<AnalysisResult, 'date' | 'location'> & { assetIds?: string[] };
 }
 export interface QueuedRun {
   runId: string;
@@ -227,6 +227,26 @@ export function keeperEnqueueContextualMessage(sessionId: string, body: KeeperMe
   return organizer<KeeperQueuedMessage>(`/keeper/sessions/${sessionId}/messages`, body, 'POST', signal);
 }
 
+/** Send a message using the fields understood by the current worker. Context
+ * support is negotiated by the caller so an older worker can keep receiving
+ * usable chat without pretending that page context was stored. */
+export function keeperEnqueueLegacyMessage(
+  sessionId: string,
+  body: Pick<KeeperMessageRequest, 'content' | 'assetIds' | 'options'>,
+  signal?: AbortSignal,
+) {
+  return organizer<KeeperQueuedMessage>(
+    `/keeper/sessions/${sessionId}/messages`,
+    {
+      content: body.content,
+      ...(body.assetIds && body.assetIds.length > 0 && { assetIds: body.assetIds }),
+      ...(body.options && { options: body.options }),
+    },
+    'POST',
+    signal,
+  );
+}
+
 export function organizerProviderSettings(signal?: AbortSignal) {
   return organizer<ProviderSettingsStatus>('/admin/provider', undefined, 'GET', signal);
 }
@@ -245,8 +265,15 @@ export function organizerResetProviderSettings(signal?: AbortSignal) {
 
 export function keeperSessions(cursor?: string, limit = 50, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {params.set('cursor', cursor);}
-  return organizer<{ sessions: KeeperSession[]; nextCursor: string | null }>(`/keeper/sessions?${params}`, undefined, 'GET', signal);
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return organizer<{ sessions: KeeperSession[]; nextCursor: string | null }>(
+    `/keeper/sessions?${params}`,
+    undefined,
+    'GET',
+    signal,
+  );
 }
 
 export function keeperCreateSession(title?: string, signal?: AbortSignal) {
@@ -255,8 +282,15 @@ export function keeperCreateSession(title?: string, signal?: AbortSignal) {
 
 export function keeperMessages(sessionId: string, cursor?: string, limit = 100, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {params.set('cursor', cursor);}
-  return organizer<{ messages: KeeperMessage[]; nextCursor: string | null }>(`/keeper/sessions/${sessionId}/messages?${params}`, undefined, 'GET', signal);
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return organizer<{ messages: KeeperMessage[]; nextCursor: string | null }>(
+    `/keeper/sessions/${sessionId}/messages?${params}`,
+    undefined,
+    'GET',
+    signal,
+  );
 }
 
 export function keeperEnqueueMessage(sessionId: string, content: string, signal?: AbortSignal) {
@@ -265,8 +299,15 @@ export function keeperEnqueueMessage(sessionId: string, content: string, signal?
 
 export function keeperSessionRuns(sessionId: string, cursor?: string, limit = 50, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {params.set('cursor', cursor);}
-  return organizer<{ runs: KeeperRun[]; nextCursor: string | null }>(`/keeper/sessions/${sessionId}/runs?${params}`, undefined, 'GET', signal);
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return organizer<{ runs: KeeperRun[]; nextCursor: string | null }>(
+    `/keeper/sessions/${sessionId}/runs?${params}`,
+    undefined,
+    'GET',
+    signal,
+  );
 }
 
 export function keeperRun(runId: string, signal?: AbortSignal) {
@@ -275,8 +316,15 @@ export function keeperRun(runId: string, signal?: AbortSignal) {
 
 export function keeperEvents(runId: string, cursor?: string, limit = 100, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {params.set('cursor', cursor);}
-  return organizer<{ events: KeeperEvent[]; nextCursor: string | null }>(`/keeper/runs/${runId}/events?${params}`, undefined, 'GET', signal);
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return organizer<{ events: KeeperEvent[]; nextCursor: string | null }>(
+    `/keeper/runs/${runId}/events?${params}`,
+    undefined,
+    'GET',
+    signal,
+  );
 }
 
 export function keeperStop(runId: string, signal?: AbortSignal) {
@@ -291,9 +339,71 @@ export function keeperSchedule(signal?: AbortSignal) {
   return organizer<KeeperSchedule>('/keeper/schedule', undefined, 'GET', signal);
 }
 
-export function keeperSetSchedule(body: Partial<Pick<KeeperSchedule, 'enabled' | 'hour' | 'time_zone'>> & { timeZone?: string }, signal?: AbortSignal) {
+export function keeperSetSchedule(
+  body: Partial<Pick<KeeperSchedule, 'enabled' | 'hour' | 'time_zone'>> & { timeZone?: string },
+  signal?: AbortSignal,
+) {
   const { time_zone: _timeZone, ...rest } = body;
-  return organizer<KeeperSchedule>('/keeper/schedule', { ...rest, ...(body.timeZone && { timeZone: body.timeZone }), ...(_timeZone && { time_zone: _timeZone }) }, 'PUT', signal);
+  return organizer<KeeperSchedule>(
+    '/keeper/schedule',
+    { ...rest, ...(body.timeZone && { timeZone: body.timeZone }), ...(_timeZone && { time_zone: _timeZone }) },
+    'PUT',
+    signal,
+  );
+}
+
+export class OrganizerRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'OrganizerRequestError';
+  }
+}
+
+export function isKeeperContextCapabilityRejection(error: unknown): error is OrganizerRequestError {
+  if (!(error instanceof OrganizerRequestError) || ![400, 422].includes(error.status)) {
+    return false;
+  }
+  const message = error.message.toLowerCase();
+  return (
+    message.includes('invalid keeper message') ||
+    message.includes('unsupported keeper context') ||
+    message.includes('unknown keeper context') ||
+    message.includes('unknown field context') ||
+    (message.includes('context') && (message.includes('unsupported') || message.includes('unknown')))
+  );
+}
+
+function parseErrorPayload(value: unknown, depth = 0): string | undefined {
+  if (depth > 3) {
+    return;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return;
+    }
+    try {
+      return parseErrorPayload(JSON.parse(trimmed) as unknown, depth + 1);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return;
+  }
+  const objectValue = value as Record<string, unknown>;
+  for (const key of ['error', 'message']) {
+    if (!Object.hasOwn(objectValue, key)) {
+      continue;
+    }
+    const detail = parseErrorPayload(objectValue[key], depth + 1);
+    if (detail) {
+      return detail;
+    }
+  }
 }
 
 export function safeSourceUrl(value: string): string | undefined {
@@ -319,14 +429,20 @@ export async function organizer<T = unknown>(
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   if (!response.ok) {
-    const data: unknown = await response.json().catch(() => null);
-    const detail =
-      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error : undefined;
-    throw new Error(
+    const raw = await response.text().catch(() => '');
+    let data: unknown = raw;
+    try {
+      data = JSON.parse(raw) as unknown;
+    } catch {
+      // Keep the plain response text for the error detail.
+    }
+    const detail = parseErrorPayload(data);
+    throw new OrganizerRequestError(
       detail ||
         (response.status === 503
           ? 'Organizer worker is not configured.'
           : `Organizer request failed (${response.status})`),
+      response.status,
     );
   }
   if (response.status === 204) {

@@ -5,7 +5,6 @@
 <script lang="ts">
   import { useActions, type ActionArray } from '$lib/actions/use-actions';
   import FamilyBottomNavigation from '$lib/components/family/FamilyBottomNavigation.svelte';
-  import GlobalKeeperPanel from '$lib/components/family/GlobalKeeperPanel.svelte';
   import NavigationBar from '$lib/components/shared-components/navigation-bar/NavigationBar.svelte';
   import UserSidebar from '$lib/components/shared-components/side-bar/UserSidebar.svelte';
   import type { HeaderButtonActionItem } from '$lib/types';
@@ -110,4 +109,3 @@
 </div>
 
 <FamilyBottomNavigation hidden={hideNavbar} />
-<GlobalKeeperPanel />

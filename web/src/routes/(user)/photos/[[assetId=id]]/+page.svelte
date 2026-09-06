@@ -1,5 +1,6 @@
 <script lang="ts">
   import ActionMenuItem from '$lib/components/ActionMenuItem.svelte';
+  import FamilyHighlights from '$lib/components/family/FamilyHighlights.svelte';
   import UserPageLayout from '$lib/components/layouts/UserPageLayout.svelte';
   import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
   import EmptyPlaceholder from '$lib/components/shared-components/EmptyPlaceholder.svelte';
@@ -19,27 +20,23 @@
   import { assetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
   import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
   import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { memoryManager } from '$lib/managers/memory-manager.svelte';
+  import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import { TimelineManager } from '$lib/managers/timeline-manager/timeline-manager.svelte';
-  import { Route } from '$lib/route';
   import { getAssetBulkActions } from '$lib/services/asset.service';
   import { getStackBulkActions } from '$lib/services/stack.service';
-  import { getAssetMediaUrl, memoryLaneTitle } from '$lib/utils';
   import { type OnLink, type OnUnlink } from '$lib/utils/actions';
   import { openFileUploadDialog } from '$lib/utils/file-uploader';
-  import { getAltText } from '$lib/utils/thumbnail-util';
-  import { toTimelineAsset } from '$lib/utils/timeline-util';
   import { AssetVisibility } from '@immich/sdk';
-  import MemoryCard from '$lib/components/memories/MemoryCard.svelte';
-  import { ActionButton, CommandPaletteDefaultProvider, ImageCarousel } from '@immich/ui';
+  import { ActionButton, CommandPaletteDefaultProvider } from '@immich/ui';
   import { mdiDotsVertical } from '@mdi/js';
-  import { DateTime } from 'luxon';
+  import { untrack } from 'svelte';
   import { t } from 'svelte-i18n';
 
   let timelineManager = $state<TimelineManager>() as TimelineManager;
   const options = { visibility: AssetVisibility.Timeline, withStacked: true, withPartners: true };
 
   let selectedAssets = $derived(assetMultiSelectManager.assets);
+  let hasPhotoSelection = false;
   let isLinkActionAvailable = $derived.by(() => {
     const isLivePhoto = selectedAssets.length === 1 && !!selectedAssets[0].livePhotoVideoId;
     const isLivePhotoCandidate =
@@ -75,18 +72,22 @@
     assetMultiSelectManager.clear();
   };
 
-  const items = $derived(
-    memoryManager.memories.map((memory) => ({
-      id: memory.id,
-      title: $memoryLaneTitle(memory),
-      href: Route.viewMemory({ id: memory.id, assetId: memory.assets[0].id }),
-      alt: $t('memory_lane_title', { values: { title: $getAltText(toTimelineAsset(memory.assets[0])) } }),
-      src: getAssetMediaUrl({ id: memory.assets[0].id }),
-      type: memory.type,
-    })),
-  );
-
-  memoryManager.setFilters({ $for: DateTime.now().toISODate() });
+  $effect(() => {
+    const currentAssetId = assetViewerManager.isViewing ? assetViewerManager.asset?.id : undefined;
+    const selectedAssets = assetMultiSelectManager.assets;
+    const selectedAssetIds = (
+      selectedAssets.length > 0 ? selectedAssets : assetMultiSelectManager.takeNavigationSelection()
+    ).map(({ id }) => id);
+    if (selectedAssetIds.length > 0) {
+      hasPhotoSelection = true;
+    }
+    untrack(() =>
+      familyKeeperStore.updateContext({
+        currentAssetId,
+        ...((selectedAssetIds.length > 0 || hasPhotoSelection) && { selectedAssetIds }),
+      }),
+    );
+  });
 </script>
 
 <UserPageLayout hideNavbar={assetMultiSelectManager.selectionActive} scrollbar={false}>
@@ -99,13 +100,7 @@
     onEscape={handleEscape}
     withStacked
   >
-    {#if authManager.preferences.memories.enabled}
-      <ImageCarousel {items}>
-        {#snippet child(item)}
-          <MemoryCard {item} />
-        {/snippet}
-      </ImageCarousel>
-    {/if}
+    <FamilyHighlights memoriesEnabled={authManager.preferences.memories.enabled} />
     {#snippet empty()}
       <EmptyPlaceholder text={$t('no_assets_message')} onClick={() => openFileUploadDialog()} class="mx-auto mt-10" />
     {/snippet}

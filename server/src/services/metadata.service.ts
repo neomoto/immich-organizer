@@ -532,7 +532,6 @@ export class MetadataService extends BaseService {
       await this.assetRepository.unlockProperties(asset.id, lockedProperties);
 
       return JobStatus.Success;
-    }
     };
 
     // Keep the EXIF snapshot, filesystem write, and lock release in one

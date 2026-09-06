@@ -59,3 +59,43 @@ Mobile visual work is deferred by user direction and is not a task acceptance ga
 Task 04 handoff: native Search uses a full-screen route without the global shell. Ensure Keeper remains available there and in photo context.
 Replace the inherited KeeperPanel worker/checkpoint copy with plain user-facing conversation text.
 Task 09 will complete the natural-language Search experience.
+
+## Task 04 initial state review
+
+- Open: scope persisted Keeper session IDs and drafts to the authenticated account, including account changes after session expiry.
+- Open: clear in-memory photo context on account change and logout.
+- Open: retry without context only after a confirmed legacy capability rejection. Do not retry uncertain submissions or provider failures.
+
+The root sent these findings to the task 04 agent. Focused regression tests must cover these behaviors.
+
+Root found and reproduced a Photos initialization loop: `updateContext` read the same reactive state it replaced inside a route effect.
+The browser reported `effect_update_depth_exceeded` and rendered an empty main area.
+Root fixed the shared-store read with `untrack` and reloaded the synthetic Photos page.
+The timeline, synthetic photo, and highlight strip rendered with zero console errors after the fix.
+A permanent regression remains required in task 04.
+
+Root desktop continuity check passed in the synthetic browser:
+
+- Created the `Desktop context review` session through the UI.
+- Typed an unsent draft and moved from Photos to Search.
+- Verified the final `/search` URL, unchanged draft, and same active session.
+- Keeper remained available on Search with zero console errors. No message or model request was sent.
+
+Final task 04 browser review found a legacy error-wrapper bug.
+The native bridge returned HTTP 400 with `{"message":"{\"error\":\"Invalid keeper message\"}"}` for unsupported context.
+The client showed a generic 400 error instead of the explicit send-without-context choice.
+No message was enqueued. Root reopened task 04 with a `/goal` follow-up for bounded error normalization and regression tests.
+
+Final task 04 desktop review: accepted.
+
+- The wrapped-error regression is fixed. The real synthetic server now produces the explicit Send without context choice.
+- Keep draft preserves the unsent message. The unscoped send action was not invoked.
+- Opening focuses the panel. Escape closes Keeper, restores its trigger, and stays on the native Search route.
+- Root fixed Escape capture so the underlying Search/viewer shortcut does not also run.
+- The native photo viewer exposes Keeper and shows Current photo context.
+- Root constrained fixed viewer/search controls beside the panel. At 1440 pixels, the viewer occupies 832 pixels and Keeper occupies 608 pixels.
+- The full synthetic photo and native viewer controls remain visible, with zero console errors.
+- Four focused files passed with 14 tests. Final Svelte check and targeted lint passed. Diff whitespace check passed.
+- Account-scoped persistence was reviewed in code. Two-account runtime isolation and upload/playback remain task 13 requirements.
+
+Final viewer screenshot: `output/playwright/keeper-viewer-desktop-fixed.png`.

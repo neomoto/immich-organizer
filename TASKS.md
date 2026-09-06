@@ -23,7 +23,7 @@ Keep production credentials and private images out of tracked files and tool out
 | [01: Preview repair and read-only pilot](tasks/family-library/01.md) | integration | incomplete; deferred for command diagnosis | `/root/task01_preview_pilot` |
 | [02: API contracts and permission boundaries](tasks/family-library/02.md) | intelligence/API | complete; root accepted | `/root/task02_contracts` |
 | [03: Design tokens and family navigation](tasks/family-library/03.md) | frontend | complete; root accepted desktop scope | `/root/task03_navigation` |
-| [04: Photos and contextual Keeper shell](tasks/family-library/04.md) | frontend | queued | unassigned |
+| [04: Photos and contextual Keeper shell](tasks/family-library/04.md) | frontend | complete; root accepted desktop scope | `/root/task04_photos_keeper` |
 | [05: Whole-library search backend](tasks/family-library/05.md) | intelligence/API | queued | unassigned |
 | [06: Enrichment policy and durable suggestions](tasks/family-library/06.md) | intelligence/API | queued | unassigned |
 | [07: Durable task scope and contextual Keeper backend](tasks/family-library/07.md) | intelligence/API | queued | unassigned |
