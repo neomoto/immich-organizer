@@ -164,6 +164,38 @@ export interface SuggestionConflict {
 export type OrganizerTaskStatus = 'queued' | 'running' | 'waiting' | 'paused' | 'complete' | 'failed' | 'stopped';
 export type TaskAssetState = 'discovered' | 'queued' | 'analyzing' | 'analyzed' | 'failed' | 'waiting' | 'skipped';
 
+export type KeeperOperation =
+  | 'analyze_photos'
+  | 'group_events'
+  | 'check_dates_places'
+  | 'find_duplicates'
+  | 'cleanup_candidates'
+  | 'reprocess_findings';
+
+export type KeeperScope =
+  | { kind: 'current_selection' | 'selection'; assetIds: string[] }
+  | { kind: 'album'; albumId: string; title?: string }
+  | { kind: 'date_range'; from: string; to: string }
+  | { kind: 'unprocessed' }
+  | { kind: 'entire_library' };
+
+export interface KeeperTaskRequest {
+  operation: KeeperOperation;
+  scope: KeeperScope;
+  options?: {
+    revisit?: boolean;
+    createPrivateEvents?: boolean;
+    dates?: boolean;
+    places?: boolean;
+    descriptions?: boolean;
+    ocr?: boolean;
+    duplicates?: boolean;
+    cleanup?: boolean;
+    [key: string]: unknown;
+  };
+  timing?: { mode: 'now' | 'once_later' | 'repeat_schedule'; at?: string; cron?: string };
+}
+
 export interface TaskCounts {
   discovered: number;
   analyzed: number;
@@ -175,6 +207,10 @@ export interface TaskCounts {
 export interface OrganizerTask {
   id: string;
   status: OrganizerTaskStatus;
+  operation?: KeeperOperation | string;
+  scope?: KeeperScope | Record<string, unknown>;
+  options?: Record<string, unknown>;
+  timing?: Record<string, unknown>;
   source: 'library' | 'album' | 'selection' | 'keeper' | string;
   counts: TaskCounts;
   requested: number;
@@ -183,6 +219,7 @@ export interface OrganizerTask {
   analyzed: number;
   failures: number;
   quotaWaits: number;
+  waitReason?: string | null;
   createdAt: string;
   updatedAt: string;
   endedAt?: string | null;
@@ -223,6 +260,8 @@ export interface TaskAssetsPage extends OrganizerPage<TaskAssetMembership> {
   taskId: string;
   counts: TaskCounts;
 }
+
+export interface OrganizerActivityPage extends OrganizerPage<ActivityItem> {}
 
 export type ActivityPage = OrganizerPage<ActivityItem>;
 

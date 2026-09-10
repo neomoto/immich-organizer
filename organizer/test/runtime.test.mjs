@@ -79,7 +79,7 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
         originalExif: { DateTimeOriginal: '2014:08:12 10:00:00', OffsetTimeOriginal: '+03:00' },
       }] }));
     });
-    await t.test('automatic application creates caption, approximate GPS, tags and event album', async () => {
+    await t.test('automatic analysis creates durable review suggestions without canonical writes', async () => {
       success(await api('/organizer/settings', { automatic: true }, 'PUT'));
       const run = success(await api('/organizer/runs', { assetIds: [id], limit: 1, reanalyze: true }));
       await until(async () => success(await api('/organizer/status')).runs.find(r => r.id === run.runId), r => r?.status === 'complete', 'automatic inventory did not finish');
@@ -89,27 +89,45 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
           a?.result?.contextHash && a.result.contextHash !== previousAnalysisMarker,
         'automatic analysis did not finish a new revision',
       );
-      const canonical = await until(async () => ({
-        asset: success(await api('/assets/' + id)),
-        events: success(await api('/organizer/events')),
-        albums: success(await api('/albums?assetId=' + id)),
-      }), state => {
-        const event = state.events[0];
-        return state.asset.exifInfo?.description === analysis.result.caption &&
-          state.asset.exifInfo?.latitude === 48.8566 &&
-          state.asset.exifInfo?.longitude === 2.3522 &&
-          state.asset.tags?.some(tag => tag.value === 'AI/Synthetic') &&
-          event && state.albums.some(album => album.id === event.album);
-      }, 'automatic canonical application did not settle');
-      const after = canonical.asset;
-      assert.equal(after.exifInfo.description, analysis.result.caption);
-      assert.equal(after.exifInfo.latitude, 48.8566);
-      assert.equal(after.exifInfo.longitude, 2.3522);
+      // The automatic switch no longer writes canonical fields: enrichment is
+      // review-gated (PLAN 'Separate enrichment from edits', task 06).
+      const untouched = success(await api('/assets/' + id));
+      assert.equal(untouched.exifInfo.latitude ?? null, null);
+      assert.equal(untouched.exifInfo.longitude ?? null, null);
+      assert.equal(untouched.exifInfo.description || '', '');
+      assert.equal(untouched.tags.some(tag => tag.value === 'AI/Synthetic'), false, 'tags must not be written without review');
+      assert.equal((success(await api('/albums?assetId=' + id))).length, 0, 'no automatic event album');
+      const suggestions = await until(
+        async () => success(await api('/organizer/suggestions?status=pending&assetId=' + id)).suggestions,
+        list => list.some(s => s.kind === 'description'),
+        'durable suggestions did not appear',
+      );
+      assert.equal(suggestions.some(s => s.kind === 'tag'), false, 'unappliable kinds must not be suggested');
+      // A combined proposal becomes one revision-bound description suggestion
+      // whose patch carries the caption and the approximate GPS together.
+      const description = suggestions.find(s => s.kind === 'description');
+      assert.equal(description.after.description, analysis.result.caption);
+      assert.equal(description.after.latitude, 48.8566);
+      assert.equal(description.after.longitude, 2.3522);
+      assert.equal(description.before.latitude ?? null, null);
       assert.equal(analysis.proposal.locationApproximate, true);
-      assert.ok(after.tags.some(tag => tag.value === 'AI/Synthetic'));
-      const events = canonical.events;
-      assert.ok(events.length > 0);
-      assert.ok(canonical.albums.some(album => album.id === events[0].album));
+      const accepted = success(await api(`/organizer/suggestions/${description.id}/accept`, {
+        expectedRevision: description.assetRevision,
+        expectedEvidenceRevision: description.evidenceRevision,
+      }));
+      assert.equal(accepted.suggestion.status, 'accepted');
+      const canonical = await until(async () => success(await api('/assets/' + id)), a =>
+        a.exifInfo?.description === analysis.result.caption &&
+        a.exifInfo?.latitude === 48.8566 &&
+        a.exifInfo?.longitude === 2.3522,
+      'accepted suggestions did not settle canonically');
+      assert.ok(canonical.exifInfo.description);
+      const replay = await api(`/organizer/suggestions/${description.id}/accept`, {
+        expectedRevision: description.assetRevision,
+        expectedEvidenceRevision: description.evidenceRevision,
+      });
+      assert.equal(replay.status, 409);
+      assert.equal(replay.data.code, 'already_resolved');
     });
     await t.test('Keeper persists chat, executes native tools, hydrates pixels, schedules housekeeping and isolates owners', async () => {
       const session = success(await api('/organizer/keeper/sessions', { title: 'Runtime Keeper' }));
@@ -152,22 +170,21 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
       const changes = success(await api('/organizer/history')).filter(c => c.asset === id && c.status === 'applied');
       metadataChange = changes.find(c => c.kind === 'metadata');
       assert.ok(metadataChange);
-      assert.equal(metadataChange.before_value.latitude, null);
-      assert.equal(metadataChange.before_value.longitude, null);
+      assert.equal(metadataChange.before_value.latitude ?? null, null);
+      assert.equal(metadataChange.before_value.longitude ?? null, null);
       for (const change of changes) {
         assert.equal(success(await api('/organizer/undo/' + change.id, {})).undone, true);
         assert.equal(success(await api('/organizer/undo/' + change.id, {})).undone, true, 'undo replay must be idempotent');
       }
       const restored = await until(async () => success(await api('/assets/' + id)), asset =>
-        (asset.exifInfo?.latitude ?? null) === (metadataChange.before_value.latitude ?? null) &&
-        (asset.exifInfo?.longitude ?? null) === (metadataChange.before_value.longitude ?? null) &&
+        (asset.exifInfo?.latitude ?? null) === null &&
+        (asset.exifInfo?.longitude ?? null) === null &&
         (asset.exifInfo?.description || '') === (metadataChange.before_value.description || '') &&
         !asset.tags?.some(tag => tag.value === 'AI/Synthetic'),
       'canonical metadata undo did not settle');
       assert.equal(restored.exifInfo.latitude ?? null, null);
       assert.equal(restored.exifInfo.longitude ?? null, null);
       assert.equal(restored.exifInfo.description || '', metadataChange.before_value.description || '');
-      assert.ok(!restored.tags.some(tag => tag.value === 'AI/Synthetic'));
       for (const c of changes.filter(c => c.kind === 'album')) {
         await until(async () => success(await api('/albums?assetId=' + id)), albums =>
           !albums.some(album => album.id === c.before_value.albumId),

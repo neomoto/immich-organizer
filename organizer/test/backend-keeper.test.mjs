@@ -12,6 +12,7 @@ import {
   requestStop,
   resumeRun,
 } from "../src/keeper/session.mjs";
+import { changeTask, suggestionResult, validateTaskBody } from "../src/family.mjs";
 import { KeeperHarness } from "../src/keeper/harness.mjs";
 import { withProviderCall } from "../src/keeper/provider.mjs";
 import { validateToolTranscript } from "../src/keeper/provider.mjs";
@@ -155,6 +156,78 @@ test("native transcripts preserve assistant calls and reject unpaired tool outpu
   assert.equal(validateToolTranscript(valid), true);
   assert.throws(() => validateToolTranscript([{ role: "tool", tool_call_id: "orphan", content: "x" }]), /tool result transcript/);
   assert.throws(() => validateToolTranscript([{ role: "assistant", tool_calls: [{ id: "dangling", function: { name: "search_photos", arguments: "{}" } }] }]), /no matching results/);
+});
+
+test("family task validation rejects unimplemented operations with a 400 contract", () => {
+  const request = (operation, timing) => ({ operation, scope: { kind: "entire_library" }, timing });
+  for (const operation of ["group_events", "find_duplicates", "cleanup_candidates"]) {
+    assert.throws(
+      () => validateTaskBody(request(operation)),
+      (error) => error.status === 400 && error.code === "invalid_operation",
+    );
+  }
+  for (const operation of ["analyze_photos", "check_dates_places", "reprocess_findings"]) {
+    assert.equal(validateTaskBody(request(operation)).operation, operation);
+  }
+  assert.throws(
+    () => validateTaskBody(request("analyze_photos", { mode: "once_later" })),
+    (error) => error.status === 400 && error.code === "invalid_request",
+  );
+  assert.throws(
+    () => validateTaskBody(request("analyze_photos", { mode: "repeat_schedule", at: "not-a-date" })),
+    (error) => error.status === 400 && error.code === "invalid_request",
+  );
+  assert.equal(validateTaskBody(request("analyze_photos", { mode: "repeat_schedule" })).timing.mode, "repeat_schedule");
+  assert.equal(
+    validateTaskBody(request("analyze_photos", { mode: "once_later", at: "2026-09-10T03:00" })).timing.at,
+    "2026-09-10T03:00",
+  );
+});
+
+test("suggestion evidence is projected to the review card contract", () => {
+  const projected = suggestionResult({
+    id: "00000000-0000-4000-8000-000000000006",
+    asset: "00000000-0000-4000-8000-000000000003",
+    kind: "description",
+    status: "pending",
+    asset_revision: 2,
+    evidence_revision: "abc",
+    evidence: [
+      { text: "Beach at sunset", url: "https://example.test/a" },
+      { summary: "Already projected", sourceUrl: "https://example.test/b" },
+    ],
+    created_at: new Date(),
+    updated_at: new Date(),
+  });
+  assert.deepEqual(projected.evidence, [
+    { summary: "Beach at sunset", sourceUrl: "https://example.test/a" },
+    { summary: "Already projected", sourceUrl: "https://example.test/b" },
+  ]);
+  assert.equal(projected.assetRevision, "2");
+});
+
+test("family task stop is terminal, owner-scoped, and resumable", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner, other } = fixture_;
+    const taskId = randomUUID();
+    const assetId = randomUUID();
+    await sql`INSERT INTO organizer_tasks(id,owner,operation,scope,options,timing,status) VALUES(${taskId},${owner},'analyze_photos',${sql.json({ kind: "selection", assetIds: [assetId] })},'{}','{"mode":"now"}','queued')`;
+    await sql`INSERT INTO organizer_task_assets(task,asset,state) VALUES(${taskId},${assetId},'waiting')`;
+    const stopped = await changeTask(sql, { id: owner }, taskId, "stop");
+    assert.equal(stopped.status, "stopped");
+    assert.ok(stopped.endedAt);
+    const restop = await changeTask(sql, { id: owner }, taskId, "stop");
+    assert.equal(restop.conflict, true);
+    assert.equal(restop.code, "task_not_stoppable");
+    assert.equal(await changeTask(sql, { id: other }, taskId, "stop"), null);
+    const resumed = await changeTask(sql, { id: owner }, taskId, "resume");
+    assert.equal(resumed.status, "queued");
+    const [member] = await sql`SELECT state FROM organizer_task_assets WHERE task=${taskId} AND asset=${assetId}`;
+    assert.equal(member.state, "queued");
+  } finally {
+    await cleanup(fixture_);
+  }
 });
 
 test("registered photo tools expose references, queue durable analysis, and never accept model facts", { skip: !database }, async () => {

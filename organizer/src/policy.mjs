@@ -8,9 +8,57 @@ export const DEFAULTS = Object.freeze({
   geolocation: true,
   approximatePins: true,
   webLookup: true,
+  incomingEnabled: false,
+  permittedFrom: null,
+  permittedTo: null,
+  suggestDates: true,
+  suggestPlaces: true,
+  suggestDescriptions: true,
+  suggestCleanup: false,
   dailyLimit: 5000,
   language: "English",
 });
+const CLOCK = /^\d{2}:\d{2}$/;
+const minutesOfDay = (value) => {
+  if (typeof value !== "string" || !CLOCK.test(value)) return null;
+  const [hour, minute] = value.split(":").map(Number);
+  if (hour > 23 || minute > 59) return null;
+  return hour * 60 + minute;
+};
+/**
+ * Automation may only spend model calls inside the configured daily window.
+ * A window applies when both ends parse; `from` past `to` (e.g. 22:00–06:00)
+ * wraps midnight. Absent or degenerate windows never block processing.
+ */
+export function withinPermittedHours(
+  settings = {},
+  now = new Date(),
+  timeZone = "UTC",
+) {
+  const from = minutesOfDay(settings.permittedFrom);
+  const to = minutesOfDay(settings.permittedTo);
+  if (from === null || to === null || from === to) return true;
+  let clock;
+  try {
+    clock = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(now);
+  } catch {
+    clock = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "UTC",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(now);
+  }
+  const current = (Number(clock.slice(0, 2)) % 24) * 60 + Number(clock.slice(3));
+  return from < to
+    ? current >= from && current <= to
+    : current >= from || current <= to;
+}
 export const digest = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const eligible = (a) =>
@@ -128,7 +176,12 @@ export function propose(
 ) {
   const exif = asset.exifInfo || {};
   const patch = {};
-  if (!locks.description && !exif.description?.trim())
+  // Owner suggestion preferences gate what analysis may propose at all; an
+  // unset flag keeps the previous behavior so partial settings stay permissive.
+  const suggestDescriptions = settings.suggestDescriptions !== false;
+  const suggestDates = settings.suggestDates !== false;
+  const suggestPlaces = settings.suggestPlaces !== false;
+  if (suggestDescriptions && !locks.description && !exif.description?.trim())
     patch.description = observation.caption;
   const currentDay = (exif.dateTimeOriginal || asset.fileCreatedAt || "").slice(
     0,
@@ -153,6 +206,7 @@ export function propose(
     facts.captureDay || (original.verified === true && validDay(originalDay) ? originalDay : null);
   const captureMedia = ["photo", "video"].includes(observation.category);
   if (
+    suggestDates &&
     !locks.date &&
     captureMedia &&
     suspectDate &&
@@ -174,6 +228,7 @@ export function propose(
     ? { ...inferredLocation, precision: "venue" } : inferredLocation;
   const missingGPS = exif.latitude == null || exif.longitude == null;
   if (
+    suggestPlaces &&
     !locks.location &&
     captureMedia &&
     settings.geolocation &&
@@ -189,12 +244,14 @@ export function propose(
     version: VERSION,
     patch,
     estimatedDate: d,
+    tags: suggestDescriptions
+      ? [...new Set(observation.tags)]
+          .slice(0, 15)
+          .map((t) => `AI/${t.trim().slice(0, 100)}`)
+          .filter((t) => t !== "AI/")
+      : [],
     estimatedLocation: l,
     locationApproximate: l ? l.precision !== "camera" : null,
-    tags: [...new Set(observation.tags)]
-      .slice(0, 15)
-      .map((t) => `AI/${t.trim().slice(0, 100)}`)
-      .filter((t) => t !== "AI/"),
     evidence: observation.evidence,
   };
 }

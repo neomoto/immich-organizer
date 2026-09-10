@@ -90,9 +90,30 @@ function resultSummary(row) {
   });
 }
 
-async function searchPhotos(input, context, { sql, engine }) {
+async function searchPhotos(input, context, { sql, engine, search }) {
   const owner = ownerOf(context);
   const query = boundedText(String(input.query ?? input.q ?? ""), 200, "search query");
+  // Keeper uses the same whole-library snapshot as the family Search page.
+  // Keep the legacy status/offset form for older callers that explicitly ask
+  // about the analysis queue; it cannot accidentally broaden an owner scope.
+  if (search && input.status === undefined && input.offset === undefined) {
+    const limit = input.limit == null ? 25 : Number(input.limit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw Error("Invalid search pagination");
+    const page = await search.search(owner, {
+      query,
+      limit,
+      ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      ...(input.searchId === undefined ? {} : { searchId: input.searchId }),
+    }, { interpretProvider: false });
+    return {
+      results: page.results,
+      searchId: page.searchId,
+      nextCursor: page.nextCursor,
+      interpretation: page.interpretation,
+      provider: page.provider,
+      fallback: page.fallback,
+    };
+  }
   const status = input.status ?? "";
   if (status && !ANALYSIS_STATUSES.includes(status)) throw Error("Invalid analysis status");
   const offset = input.offset == null ? 0 : Number(input.offset);
@@ -382,14 +403,14 @@ async function undoChange(input, context, { sql, engine }) {
   }
 }
 
-export function createKeeperTools({ sql, engine } = {}) {
+export function createKeeperTools({ sql, engine, search } = {}) {
   if (!sql || !engine) throw Error("Keeper tools require the organizer database and engine");
   return new ToolRegistry([
     {
       name: "search_photos",
-      description: "Search the owner's inventoried photo evidence and return bounded asset references.",
-      parameters: { type: "object", properties: { query: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" }, status: { type: "string" } } },
-      execute: (input, context) => searchPhotos(input, context, { sql, engine }),
+      description: "Search the owner's whole photo library and return bounded asset references.",
+      parameters: { type: "object", properties: { query: { type: "string" }, cursor: { type: "string" }, searchId: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" }, status: { type: "string" } } },
+      execute: (input, context) => searchPhotos(input, context, { sql, engine, search }),
     },
     {
       name: "inspect_photo",

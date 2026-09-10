@@ -1,9 +1,9 @@
 import {
   mdiAccountMultipleOutline,
-  mdiChartTimelineVariant,
   mdiImageMultipleOutline,
   mdiImageMultiple,
   mdiMagnify,
+  mdiRobotOutline,
   mdiViewGridOutline,
   mdiViewGrid,
 } from '@mdi/js';
@@ -31,12 +31,7 @@ export const familyDestinations = [
     href: Route.sharing(),
     icon: mdiAccountMultipleOutline,
   },
-  {
-    id: 'activity',
-    label: 'Activity',
-    href: Route.activity(),
-    icon: mdiChartTimelineVariant,
-  },
+  { id: 'keeper', label: 'Keeper', href: Route.keeper(), icon: mdiRobotOutline },
 ] as const;
 
 export type FamilyDestinationId = (typeof familyDestinations)[number]['id'];
@@ -55,8 +50,8 @@ export const isFamilyDestinationActive = (id: FamilyDestinationId, pathname: str
     case 'sharing': {
       return pathname === '/sharing' || pathname.startsWith('/sharing/');
     }
-    case 'activity': {
-      return pathname === '/activity' || pathname.startsWith('/activity/');
+    case 'keeper': {
+      return pathname === '/keeper' || pathname.startsWith('/keeper/');
     }
   }
 };

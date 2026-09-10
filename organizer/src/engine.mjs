@@ -13,6 +13,7 @@ import {
   eventKey,
   digest,
   corroboratedDay,
+  withinPermittedHours,
 } from "./policy.mjs";
 import { analyze, lookupPlace, PROMPT, PROMPT_VERSION } from "./vision.mjs";
 import { withProviderCall } from "./keeper/provider.mjs";
@@ -354,8 +355,16 @@ export class Engine {
       FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING *`;
     if (!row) return false;
     try {
-      const o = await this.owner(row.owner),
-        a = await this.asset(o, row.id);
+      const o = await this.owner(row.owner);
+      // Automation only spends model calls inside the owner's permitted
+      // window. Release the claim untouched and re-check when the window
+      // may have opened; this gates both the queue and Keeper task engine.
+      if (!withinPermittedHours(o.settings, new Date(), this.config.timeZone)) {
+        await this.sql`UPDATE assets SET status='pending',lease_until=NULL,lease_token=NULL,
+          next_at=now()+interval '5 minutes' WHERE owner=${row.owner} AND id=${row.id} AND lease_token=${leaseToken}`;
+        return true;
+      }
+      const a = await this.asset(o, row.id);
       let result = row.result;
       const context = await this.context(o, row, a);
       if (!result) {
@@ -439,8 +448,10 @@ export class Engine {
         .sql`UPDATE assets SET result=${this.sql.json(result)},proposal=${this.sql.json(p)},updated_at=now()
         WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken} RETURNING id`;
       if(!saved.length)return true;
-      if (o.settings.automatic && !row.locks.suppressed)
-        await this.apply(o, a, row, result, p);
+      // Analysis may run for incoming content, but canonical metadata,
+      // native tags, albums, dates, and coordinates remain review actions.
+      // The structured suggestion route owns the explicit CAS-protected
+      // acceptance flow; the legacy automatic switch cannot bypass it.
       await this
         .sql`UPDATE assets SET status='analyzed',error=NULL,lease_until=NULL WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
     } catch (e) {

@@ -8,6 +8,7 @@ import { createProvider } from "./keeper/provider.mjs";
 import { createVisionMcpProvider } from "./keeper/mcp.mjs";
 import { KeeperHarness, recoverKeeperLeases } from "./keeper/harness.mjs";
 import { ToolRegistry } from "./keeper/registry.mjs";
+import { SearchError, SearchService } from "./search.mjs";
 import {
   createSession,
   enqueueMessage,
@@ -21,6 +22,22 @@ import {
   resumeRun,
 } from "./keeper/session.mjs";
 import { getSchedule, KeeperScheduler, setSchedule } from "./keeper/scheduler.mjs";
+import {
+  activity as familyActivity,
+  changeTask,
+  createTask,
+  getSuggestion,
+  getTask,
+  getTaskAssets,
+  listSuggestions,
+  loadProviderSettings,
+  mutateSuggestion,
+  providerStatus,
+  processTask,
+  resetProviderSettings,
+  writeProviderSettings,
+} from "./family.mjs";
+import { PROVIDER_MODES } from "./contracts.mjs";
 
 const secret = process.env.ORGANIZER_SECRET;
 const box = secretBox(secret);
@@ -28,18 +45,36 @@ const sql = await connect(process.env.ORGANIZER_DATABASE_URL);
 const hiddenAssetsReconciled = await reconcileHiddenAssets(sql);
 if (hiddenAssetsReconciled)
   console.info(`Reconciled ${hiddenAssetsReconciled} hidden Organizer asset rows`);
+const environmentProvider = loadConfig(process.env);
 const aiConfig = loadConfig(process.env);
+const savedProvider = await loadProviderSettings(sql, box);
+if (savedProvider.mode) aiConfig.mode = savedProvider.mode;
+if (savedProvider.textEndpoint) aiConfig.keeper.base = savedProvider.textEndpoint;
+if (savedProvider.textModel) aiConfig.keeper.model = savedProvider.textModel;
+if (savedProvider.visionEndpoint && aiConfig.vision.transport !== "mcp") aiConfig.vision.base = savedProvider.visionEndpoint;
+if (savedProvider.visionModel) aiConfig.vision.model = savedProvider.visionModel;
+if (savedProvider.visionTransport) aiConfig.vision.transport = savedProvider.visionTransport;
+if (savedProvider.key) {
+  aiConfig.keeper.key = savedProvider.key;
+  aiConfig.vision.key = savedProvider.key;
+  aiConfig.visionMcp.key = savedProvider.key;
+}
+// The coding-plan MCP provider binds the effective key at construction, so
+// every provider-settings write or reset must rebuild it from the resolved
+// mode/key rather than keep a stale (or null) instance around.
+const visionMcpProviderFor = (config) => config.mode === "zai-coding-plan"
+  ? createVisionMcpProvider({ ...config.visionMcp, status: config.providerState })
+  : null;
 const engine = new Engine(sql, box, {
   immich: process.env.IMMICH_URL || "http://immich-server:2283",
   timeZone: aiConfig.timeZone,
   aiProvider: aiConfig.mode,
   vision: aiConfig.vision,
   keeper: aiConfig.keeper,
-  visionMcpProvider: aiConfig.mode === "zai-coding-plan"
-    ? createVisionMcpProvider({ ...aiConfig.visionMcp, status: aiConfig.providerState })
-    : null,
+  visionMcpProvider: visionMcpProviderFor(aiConfig),
   providerState: aiConfig.providerState,
 });
+const searchService = new SearchService({ sql, engine, config: aiConfig });
 // Keeper receives an explicit registry.  The optional tools module is loaded
 // only when present so the backend remains useful for chat/scheduling while a
 // deployment rolls out a matching tools image. No general shell/filesystem
@@ -48,7 +83,7 @@ let keeperRegistry = new ToolRegistry();
 try {
   const toolModule = await import("./keeper/tools.mjs");
   const candidate = typeof toolModule.createKeeperTools === "function"
-    ? await toolModule.createKeeperTools({ sql, engine, box })
+    ? await toolModule.createKeeperTools({ sql, engine, box, search: searchService })
     : typeof toolModule.createToolRegistry === "function"
       ? await toolModule.createToolRegistry({ sql, engine, box })
       : toolModule.registry;
@@ -102,10 +137,89 @@ const booleanSettings = [
   "geolocation",
   "approximatePins",
   "webLookup",
+  "incomingEnabled",
+  "privateEvents",
+  "suggestDates",
+  "suggestPlaces",
+  "suggestDescriptions",
+  "suggestCleanup",
+  "paused",
 ];
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 class RequestError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
+}
+
+// "Test connection" must contact the provider: a fabricated ok hides a broken
+// key until real analysis fails. Direct mode probes the proposed OpenAI-
+// compatible text endpoint with a one-token request; coding-plan mode probes
+// the same shared key against the coding-plan endpoint and verifies the MCP
+// provider is constructible for vision.
+async function testProviderSettings(config, body = {}) {
+  const pick = (value, max = 300) =>
+    typeof value === "string" && value.trim() && value.trim().length <= max ? value.trim() : undefined;
+  if (body.mode !== undefined && !PROVIDER_MODES.includes(body.mode))
+    throw new RequestError("Invalid provider mode");
+  if (body.key !== undefined && (typeof body.key !== "string" || body.key.length > 1000))
+    throw new RequestError("Invalid provider key");
+  if (body.textEndpoint !== undefined && body.textEndpoint !== null && body.textEndpoint !== "") {
+    if (typeof body.textEndpoint !== "string") throw new RequestError("Invalid textEndpoint");
+    let url;
+    try { url = new URL(body.textEndpoint.trim()); }
+    catch { throw new RequestError("Invalid textEndpoint"); }
+    if (!["http:", "https:"].includes(url.protocol)) throw new RequestError("Invalid textEndpoint");
+  }
+  const mode = body.mode || config.mode;
+  const key = typeof body.key === "string" && body.key.length > 0 ? body.key : config.keeper?.key;
+  const model = pick(body.textModel) || config.keeper?.model || "";
+  const base = (pick(body.textEndpoint) || config.keeper?.base || "").replace(/\/+$/, "");
+  const visionTransport = pick(body.visionTransport) || config.vision?.transport || "http";
+  const visionModel = pick(body.visionModel) || config.vision?.model || "";
+  const started = Date.now();
+  if (!key) return { ok: false, mode, error: "Provider key is not configured" };
+  const text = { model, latencyMs: null, error: null };
+  const vision = { transport: visionTransport, model: visionModel, latencyMs: null, error: null };
+  let ok = true;
+  if (!base) {
+    text.error = "Provider text endpoint is not configured";
+    ok = false;
+  } else {
+    try {
+      const response = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Connection test" }] }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      await response.body?.cancel().catch(() => {});
+      text.latencyMs = Date.now() - started;
+      if (!response.ok) {
+        text.error = `Provider responded HTTP ${response.status}`;
+        ok = false;
+      }
+    } catch (error) {
+      text.latencyMs = Date.now() - started;
+      text.error = error?.name === "TimeoutError" || error?.name === "AbortError"
+        ? "Provider did not respond within 10 seconds"
+        : String(error?.message || error).slice(0, 200);
+      ok = false;
+    }
+  }
+  if (mode === "zai-coding-plan") {
+    // The MCP process shares the text key; construction plus a present key is
+    // the deepest check available without spending a full vision analysis.
+    try {
+      const provider = createVisionMcpProvider({ ...config.visionMcp, key });
+      if (!provider?.key) {
+        vision.error = "Vision MCP key is not configured";
+        ok = false;
+      }
+    } catch (error) {
+      vision.error = String(error?.message || error).slice(0, 200);
+      ok = false;
+    }
+  }
+  return { ok, mode, ...(ok ? {} : { error: text.error || vision.error || "Provider test failed" }), text, vision };
 }
 
 async function request(req) {
@@ -138,14 +252,28 @@ async function handle(req) {
           : /^\/keeper\/runs\/[\da-f-]+$/i.test(path) ? ['GET']
             : /^\/keeper\/runs\/[\da-f-]+\/events$/i.test(path) ? ['GET']
               : /^\/keeper\/runs\/[\da-f-]+\/(stop|resume)$/i.test(path) ? ['POST']
-                : path === '/keeper/schedule' ? ['GET', 'PUT'] : [];
+              : path === '/keeper/schedule' ? ['GET', 'PUT'] : [];
+  const familyMethods = path === '/tasks' ? ['POST']
+    : /^\/tasks\/[\da-f-]+$/i.test(path) ? ['GET']
+      : /^\/tasks\/[\da-f-]+\/assets$/i.test(path) ? ['GET']
+        : /^\/tasks\/[\da-f-]+\/(pause|resume|retry|stop)$/i.test(path) ? ['POST']
+          : path === '/suggestions' ? ['GET']
+            : /^\/suggestions\/[\da-f-]+$/i.test(path) ? ['GET']
+              : /^\/suggestions\/[\da-f-]+\/(accept|dismiss)$/i.test(path) ? ['POST']
+                : path === '/activity' ? ['GET']
+                  : path === '/admin/provider' ? ['GET', 'PUT']
+                    : path === '/admin/provider/test' || path === '/admin/provider/reset' ? ['POST'] : [];
   const methods = keeperMethods.length ? keeperMethods
-    : path === '/connect' || path === '/runs' || path === '/event' || path === '/manifest' || /^\/undo\/[\da-f-]+\/(prepare|complete)$/i.test(path)
+    : familyMethods.length ? familyMethods
+    : path === '/connect' || path === '/runs' || path === '/event' || path === '/manifest' || path === '/search' || /^\/undo\/[\da-f-]+\/(prepare|complete)$/i.test(path)
     ? ['POST'] : path === '/settings' ? ['PUT'] : /^\/assets\/[\da-f-]+$/i.test(path) ? ['GET','PUT']
       : ['/status','/assets','/events','/history'].includes(path) ? ['GET'] : [];
   if (!methods.length) return [404,{error:'Not found'}];
   if (!methods.includes(req.method)) return [405,{error:'Method not allowed'}];
   const body = await request(req);
+  if (familyMethods.some((method) => path.startsWith('/admin/provider')) && req.headers['x-organizer-admin'] !== 'true') {
+    return [403, { code: 'admin_required', error: 'Administrator access is required' }];
+  }
   if (keeperMethods.length) {
     const [keeperOwner] = await sql`SELECT id FROM owners WHERE id=${owner}`;
     if (!keeperOwner) return [409, { error: 'Connect Organize first' }];
@@ -222,6 +350,97 @@ async function handle(req) {
       throw error;
     }
   }
+  if (familyMethods.length) {
+    const existing = await sql`SELECT id FROM owners WHERE id=${owner}`;
+    const adminRoute = path.startsWith('/admin/provider');
+    if (!existing.length && !adminRoute) return [409, { error: 'Connect Organize first' }];
+    const o = existing.length ? await engine.owner(owner) : { id: owner, settings: { ...DEFAULTS } };
+    try {
+      if (path === '/tasks' && req.method === 'POST') return [202, await createTask(sql, engine, o, body)];
+      const taskId = path.split('/')[2];
+      if (path === `/tasks/${taskId}` && req.method === 'GET') {
+        const task = await getTask(sql, o, taskId);
+        return task ? [200, task] : [404, { code: 'not_found', error: 'Task not found' }];
+      }
+      if (path.startsWith(`/tasks/${taskId}/assets`)) {
+        const assets = await getTaskAssets(sql, o, taskId, {
+          cursor: url.searchParams.get('cursor') || '0',
+          limit: url.searchParams.get('limit') || 100,
+          state: url.searchParams.get('state') || '',
+        });
+        return assets ? [200, assets] : [404, { code: 'not_found', error: 'Task not found' }];
+      }
+      if (/^\/tasks\/[\da-f-]+\/(pause|resume|retry|stop)$/i.test(path)) {
+        const action = path.split('/')[3];
+        const result = await changeTask(sql, o, taskId, action);
+        if (!result) return [404, { code: 'not_found', error: 'Task not found' }];
+        if (result.conflict) return [409, result];
+        return [200, result];
+      }
+      if (path === '/suggestions' && req.method === 'GET') {
+        return [200, await listSuggestions(sql, o, {
+          cursor: url.searchParams.get('cursor') || '0',
+          limit: url.searchParams.get('limit') || 50,
+          status: url.searchParams.get('status') || 'pending',
+          assetId: url.searchParams.get('assetId') || undefined,
+          kind: url.searchParams.get('kind') || undefined,
+        })];
+      }
+      const suggestionId = path.split('/')[2];
+      if (path === `/suggestions/${suggestionId}` && req.method === 'GET') {
+        const suggestion = await getSuggestion(sql, o, suggestionId);
+        return suggestion ? [200, suggestion] : [404, { code: 'not_found', error: 'Suggestion not found' }];
+      }
+      if (/^\/suggestions\/[\da-f-]+\/(accept|dismiss)$/i.test(path)) {
+        const action = path.split('/')[3];
+        const result = await mutateSuggestion(sql, engine, o, suggestionId, body, action);
+        if (!result) return [404, { code: 'not_found', error: 'Suggestion not found' }];
+        if (result.conflict) return [409, result];
+        return [200, result];
+      }
+      if (path === '/activity' && req.method === 'GET') {
+        return [200, await familyActivity(sql, o, { cursor: url.searchParams.get('cursor') || '0', limit: url.searchParams.get('limit') || 50 })];
+      }
+      if (path === '/admin/provider' && req.method === 'GET') {
+        return [200, providerStatus(aiConfig, savedProvider, Object.keys(savedProvider).length ? 'saved' : 'environment')];
+      }
+      if (path === '/admin/provider' && req.method === 'PUT') {
+        const next = await writeProviderSettings(sql, box, savedProvider, body);
+        Object.assign(savedProvider, next);
+        if (next.mode) aiConfig.mode = next.mode;
+        if (next.mode) engine.config.aiProvider = next.mode;
+        if (next.textEndpoint) aiConfig.keeper.base = next.textEndpoint;
+        if (next.textModel) aiConfig.keeper.model = next.textModel;
+        if (next.visionEndpoint && aiConfig.vision.transport !== 'mcp') aiConfig.vision.base = next.visionEndpoint;
+        if (next.visionModel) aiConfig.vision.model = next.visionModel;
+        if (next.visionTransport) aiConfig.vision.transport = next.visionTransport;
+        if (next.key) {
+          aiConfig.keeper.key = next.key;
+          aiConfig.vision.key = next.key;
+          aiConfig.visionMcp.key = next.key;
+        }
+        if (next.dailyLimit) await sql`UPDATE owners SET settings=jsonb_set(settings,'{dailyLimit}',${String(next.dailyLimit)}::jsonb) WHERE true`;
+        engine.config.visionMcpProvider = visionMcpProviderFor(aiConfig);
+        return [200, providerStatus(aiConfig, savedProvider, 'saved')];
+      }
+      if (path === '/admin/provider/test' && req.method === 'POST') return [200, await testProviderSettings(aiConfig, body)];
+      if (path === '/admin/provider/reset' && req.method === 'POST') {
+        await resetProviderSettings(sql);
+        for (const key of ['mode', 'textEndpoint', 'textModel', 'visionTransport', 'visionEndpoint', 'visionModel', 'key', 'dailyLimit', 'updatedAt']) delete savedProvider[key];
+        aiConfig.mode = environmentProvider.mode;
+        Object.assign(aiConfig.keeper, environmentProvider.keeper);
+        Object.assign(aiConfig.vision, environmentProvider.vision);
+        Object.assign(aiConfig.visionMcp, environmentProvider.visionMcp);
+        engine.config.aiProvider = environmentProvider.mode;
+        engine.config.visionMcpProvider = visionMcpProviderFor(aiConfig);
+        return [200, providerStatus(environmentProvider, {}, 'environment')];
+      }
+    } catch (error) {
+      if (error?.status) return [error.status, { code: error.code || 'invalid_request', error: error.message }];
+      if (error instanceof TypeError || error instanceof RangeError) return [400, { code: 'invalid_request', error: error.message }];
+      throw error;
+    }
+  }
   if (path === "/connect" && req.method === "POST") {
     if (typeof body.key !== "string" || body.key.length < 16)
       return [400, { error: "Invalid credential" }];
@@ -237,6 +456,19 @@ async function handle(req) {
   const visible = async id => {
     try { await engine.asset(o,id); return true; } catch { return false; }
   };
+  if (path === "/search" && req.method === "POST") {
+    try {
+      return [200, await searchService.search(o, body)];
+    } catch (error) {
+      if (error instanceof SearchError || error?.status) {
+        return [error.status || 400, {
+          code: error.code || "search_failed",
+          error: error.message || "Search failed",
+        }];
+      }
+      throw error;
+    }
+  }
   if (path === "/status") {
     const counts =
       await sql`SELECT status,count(*)::int count FROM assets WHERE owner=${owner} GROUP BY status`;
@@ -256,7 +488,7 @@ async function handle(req) {
     ];
   }
   if (path === "/settings" && req.method === "PUT") {
-    if (Object.keys(body).some(k => ![...booleanSettings,'dailyLimit','language'].includes(k))) return [400,{error:'Unknown setting'}];
+    if (Object.keys(body).some(k => ![...booleanSettings,'dailyLimit','language','permittedFrom','permittedTo'].includes(k))) return [400,{error:'Unknown setting'}];
     const settings = { ...o.settings };
     for (const k of booleanSettings)
       if (k in body) {
@@ -276,6 +508,14 @@ async function handle(req) {
     if ('language' in body) {
       if (typeof body.language !== 'string' || !body.language.trim() || body.language.length > 80) return [400,{error:'Invalid language'}];
       settings.language = body.language.trim();
+    }
+    for (const key of ['permittedFrom', 'permittedTo']) {
+      if (key in body) {
+        if (typeof body[key] !== 'string' || !/^\d{2}:\d{2}$/u.test(body[key])) return [400, { error: `Invalid ${key}` }];
+        const [hour, minute] = body[key].split(':').map(Number);
+        if (hour > 23 || minute > 59) return [400, { error: `Invalid ${key}` }];
+        settings[key] = body[key];
+      }
     }
     await sql`UPDATE owners SET settings=${sql.json(settings)} WHERE id=${owner}`;
     return [200, { settings }];
@@ -299,7 +539,9 @@ async function handle(req) {
   }
   if (path === "/event" && req.method === "POST") {
     if (!uuid(body.assetId)) return [400,{error:'Invalid asset'}];
-    if (uuid(body.assetId) && o.settings.enabled && o.settings.continuous)
+    // Incoming automation is its own gate: `continuous` only lifts the pilot
+    // library cap elsewhere; it must not silently re-enable ingestion.
+    if (uuid(body.assetId) && o.settings.enabled && o.settings.incomingEnabled)
       await engine.inventory(o, { assetIds: [body.assetId], limit: 1 });
     return [200, { accepted: true }];
   }
@@ -490,12 +732,22 @@ async function keeperLoop() {
   }
 }
 const keeperWorker = keeperLoop();
+async function familyTaskLoop() {
+  while (!engine.stopping) {
+    try {
+      if (!(await processTask(sql, engine))) await sleep(1500);
+    } catch {
+      await sleep(5000);
+    }
+  }
+}
+const familyTasks = familyTaskLoop();
 process.on("SIGTERM", async () => {
   engine.stopping = true;
   keeper.stopping = true;
   keeperScheduler.stop();
   clearInterval(catchup);
   server.close();
-  await Promise.all([...workers, keeperWorker]);
+  await Promise.all([...workers, keeperWorker, familyTasks]);
   await sql.end();
 });

@@ -99,3 +99,52 @@ Final task 04 desktop review: accepted.
 - Account-scoped persistence was reviewed in code. Two-account runtime isolation and upload/playback remain task 13 requirements.
 
 Final viewer screenshot: `output/playwright/keeper-viewer-desktop-fixed.png`.
+
+## Task 05 initial search review
+
+Root reproduced these issues in the first search draft with synthetic assets:
+
+- Resolved in draft: owner-only cached captions can produce native-authorized matches.
+- Resolved in draft: the interpreted year no longer admits unrelated metadata candidates by itself.
+- Resolved in draft: winter no longer produces an invented December-only date range.
+
+The agent received the reproduction cases and requests for regression tests.
+Root also requested batch snapshot inserts and an accurate snapshot-retention bound for large libraries.
+
+Additional task 05 review gates:
+
+- Revoke partner access before fetching the page that contains the partner photo.
+- Assert more than 200 total results, the known final fixture, and terminal pagination.
+- Preserve native OCR matches even when OCR text is absent from the returned asset summary.
+- Admit owner-cache matches under album/person/tag filters only after native facet verification.
+- Preserve location filtering when native metadata requests omit EXIF fields.
+- Keep temporal words as search terms unless query interpretation actually consumed them.
+
+The initial worker HTTP test uses a native API mock. Real Immich HTTP and unavailable-worker checks remain required.
+
+Root ran the eight search unit tests and repeated the three original synthetic probes. All passed.
+This verifies the candidate-level fixes, not the unfinished native fallback or real permission integration.
+
+Root ran `backend-search-http.test.mjs` against the synthetic PostgreSQL database at port 55439. It passed without skips.
+The test uses a mock native API and a failing text provider, so real Immich integration remains unverified.
+
+Native fallback draft review remains open:
+
+- Handle the unconnected-worker response explicitly.
+- Preserve stable pagination instead of returning a terminal cursor after truncating the first page.
+- Exclude hidden companions and other ineligible assets explicitly.
+- Permit explicitly authorized shared albums outside the partner set.
+- Apply equivalent request validation to worker and native paths.
+- Preserve structured Organizer errors without changing unrelated native error contracts.
+
+Root added `organizer/test/search-runtime.test.mjs` for actual Immich HTTP verification.
+It requires `SEARCH_RUNTIME_URL` on the direct isolated backend and verifies the Compose project before mutations.
+The harness is syntax-checked but not yet executed against rebuilt images.
+It covers 210 matching photos, wrong-year/hidden/locked/trash controls, two accounts, owner evidence, shared albums, guests, partner revocation, and worker outage/recovery.
+
+Native runtime run on 2026-09-08 passed: six scenarios plus the parent test, seven tests total, zero skips, about 13 seconds.
+Root compiled current server/web sources, rebuilt both test images, and recreated only the isolated server/worker containers before that run.
+The synthetic worker was restored after the outage test. No NAS deployment occurred.
+
+Root extended the harness afterward for three remaining review cases: impossible-date validation, foreign native-snapshot lookup without deletion, and fallback refinement after worker recovery.
+These additions are syntax-checked and await the next compiled server revision.

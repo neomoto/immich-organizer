@@ -24,6 +24,9 @@ export const ORGANIZER_INTERNAL_HEADERS = {
   admin: 'x-organizer-admin',
 } as const;
 
+/** Internal marker used to preserve the worker's structured error body. */
+export const ORGANIZER_FORWARD_ERROR = Symbol('organizer-forward-error');
+
 export const ORGANIZER_BRIDGE_CONTRACT = [
   {
     name: 'search',
@@ -102,6 +105,30 @@ export const ORGANIZER_BRIDGE_CONTRACT = [
     method: 'POST',
     browserPath: '/api/organizer/tasks/:id/resume',
     workerPath: '/tasks/:id/resume',
+    auth: 'session',
+    recheck: 'none',
+  },
+  {
+    name: 'task-create',
+    method: 'POST',
+    browserPath: '/api/organizer/tasks',
+    workerPath: '/tasks',
+    auth: 'session',
+    recheck: 'asset-read',
+  },
+  {
+    name: 'task-retry',
+    method: 'POST',
+    browserPath: '/api/organizer/tasks/:id/retry',
+    workerPath: '/tasks/:id/retry',
+    auth: 'session',
+    recheck: 'none',
+  },
+  {
+    name: 'task-stop',
+    method: 'POST',
+    browserPath: '/api/organizer/tasks/:id/stop',
+    workerPath: '/tasks/:id/stop',
     auth: 'session',
     recheck: 'none',
   },

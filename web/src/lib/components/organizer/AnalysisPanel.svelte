@@ -152,6 +152,16 @@
     <p class="my-2 text-sm">Activities: {analysis.result.activities?.join(', ') || 'None recorded'}</p>
   {:else}<p class="my-2 text-sm">{loading ? 'Loading analysis…' : analysis?.status || 'Not analyzed'}</p>{/if}
   {#if analysis?.error}<p role="status">{analysis.error}</p>{/if}
+  {#if analysis?.proposal}
+    <section class="my-3 rounded-lg border border-immich-primary/20 p-3" aria-label="AI proposal review">
+      <p class="font-medium">Suggested values are ready for review</p>
+      <p class="my-1 text-sm opacity-70">
+        Keeper never writes dates, places, descriptions, tags, or albums from this finding automatically.
+      </p>
+      <pre class="max-h-48 overflow-auto text-xs wrap-break-word whitespace-pre-wrap">{JSON.stringify(analysis.proposal, null, 2)}</pre>
+      <a class="text-sm text-immich-primary" href="/keeper?section=review">Open review inbox</a>
+    </section>
+  {/if}
   <button
     type="button"
     class="my-2 text-sm text-immich-primary"
@@ -179,7 +189,7 @@
       >
     {/each}
   </div>
-  <a class="mt-3 block text-sm text-immich-primary" href="/organize">Open Organize</a>
+  <a class="mt-3 block text-sm text-immich-primary" href="/keeper">Open Keeper</a>
   <details class="mt-3">
     <summary class="cursor-pointer">Add a date or context you know</summary>
     <label class="mt-3 block text-sm"

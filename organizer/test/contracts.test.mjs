@@ -32,6 +32,16 @@ test("family bridge routes keep session and administrator boundaries explicit", 
   assert.equal(byName.get("suggestion-accept").recheck, "asset-update");
   assert.equal(byName.get("task-pause").workerPath, "/tasks/:id/pause");
   assert.equal(byName.get("task-resume").workerPath, "/tasks/:id/resume");
+  assert.equal(byName.get("task-create").browserPath, "/api/organizer/tasks");
+  assert.equal(byName.get("task-create").workerPath, "/tasks");
+  assert.equal(byName.get("task-create").method, "POST");
+  assert.equal(byName.get("task-create").recheck, "asset-read");
+  assert.equal(byName.get("task-retry").workerPath, "/tasks/:id/retry");
+  assert.equal(byName.get("task-retry").auth, "session");
+  assert.equal(byName.get("task-stop").workerPath, "/tasks/:id/stop");
+  assert.equal(byName.get("task-stop").method, "POST");
+  assert.equal(byName.get("task-stop").auth, "session");
+  assert.equal(byName.get("task-stop").recheck, "none");
   assert.equal(byName.get("admin-provider").auth, "admin-session");
   assert.equal(byName.get("admin-provider-update").auth, "admin-session");
   assert.deepEqual(ADMIN_BRIDGE_HEADERS, {

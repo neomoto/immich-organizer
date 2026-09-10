@@ -173,6 +173,112 @@ export async function connect(url, migrationAttempt = 0) {
   await sql`CREATE INDEX IF NOT EXISTS keeper_messages_session_idx ON keeper_messages(owner,session,seq)`;
   await sql`INSERT INTO organizer_schema(version) VALUES(3),(4) ON CONFLICT DO NOTHING`;
   }
+  const searchMigrationNeeded = !(await sql`SELECT version FROM organizer_schema WHERE version=5`).length;
+  if (searchMigrationNeeded) {
+  // Search candidates are a persisted, owner-scoped snapshot.  The native
+  // asset is always rechecked before serialization, so these rows never grant
+  // access after a partner/album change.
+  await sql`CREATE TABLE IF NOT EXISTS search_snapshots (
+    id uuid PRIMARY KEY,
+    owner uuid NOT NULL REFERENCES owners(id),
+    query text NOT NULL,
+    filters jsonb NOT NULL DEFAULT '{}',
+    request_filters jsonb NOT NULL DEFAULT '{}',
+    normalized_key text NOT NULL,
+    interpretation jsonb NOT NULL,
+    provider text NOT NULL,
+    fallback boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`;
+  await sql`CREATE TABLE IF NOT EXISTS search_candidates (
+    search_id uuid NOT NULL REFERENCES search_snapshots(id) ON DELETE CASCADE,
+    position int NOT NULL,
+    asset_id uuid NOT NULL,
+    score double precision NOT NULL,
+    capture_at timestamptz,
+    created_at timestamptz,
+    matched_by jsonb NOT NULL DEFAULT '[]',
+    PRIMARY KEY(search_id, position),
+    UNIQUE(search_id, asset_id)
+  )`;
+  await sql`CREATE INDEX IF NOT EXISTS search_snapshots_owner_idx ON search_snapshots(owner,created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS search_candidates_page_idx ON search_candidates(search_id,position)`;
+  await sql`INSERT INTO organizer_schema(version) VALUES(5) ON CONFLICT DO NOTHING`;
+  }
+  await sql`ALTER TABLE search_snapshots ADD COLUMN IF NOT EXISTS request_filters jsonb NOT NULL DEFAULT '{}'`;
+  await sql`ALTER TABLE search_snapshots DROP CONSTRAINT IF EXISTS search_snapshots_owner_fkey`;
+  await sql`ALTER TABLE search_snapshots ADD CONSTRAINT search_snapshots_owner_fkey FOREIGN KEY(owner) REFERENCES owners(id) ON DELETE CASCADE`;
+  const familyMigrationNeeded = !(await sql`SELECT version FROM organizer_schema WHERE version=6`).length;
+  if (familyMigrationNeeded) {
+  // Family Keeper tasks own an immutable scope. The legacy runs/assets tables
+  // remain available for the original analysis dashboard and are deliberately
+  // not used as a source of task counts.
+  await sql`CREATE TABLE IF NOT EXISTS organizer_tasks (
+    id uuid PRIMARY KEY,
+    owner uuid NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+    operation text NOT NULL,
+    scope jsonb NOT NULL DEFAULT '{}',
+    options jsonb NOT NULL DEFAULT '{}',
+    timing jsonb NOT NULL DEFAULT '{}',
+    status text NOT NULL DEFAULT 'queued',
+    requested int NOT NULL DEFAULT 0,
+    discovered int NOT NULL DEFAULT 0,
+    analyzed int NOT NULL DEFAULT 0,
+    failures int NOT NULL DEFAULT 0,
+    waiting int NOT NULL DEFAULT 0,
+    skipped int NOT NULL DEFAULT 0,
+    quota_waits int NOT NULL DEFAULT 0,
+    error text,
+    wait_reason text,
+    lease_token uuid,
+    lease_until timestamptz,
+    next_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    ended_at timestamptz
+  )`;
+  await sql`CREATE TABLE IF NOT EXISTS organizer_task_assets (
+    task uuid NOT NULL REFERENCES organizer_tasks(id) ON DELETE CASCADE,
+    asset uuid NOT NULL,
+    state text NOT NULL DEFAULT 'discovered',
+    discovered_at timestamptz NOT NULL DEFAULT now(),
+    analyzed_at timestamptz,
+    enqueued_revision bigint,
+    error text,
+    PRIMARY KEY(task, asset)
+  )`;
+  await sql`CREATE INDEX IF NOT EXISTS organizer_tasks_owner_idx ON organizer_tasks(owner,created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS organizer_tasks_claim_idx ON organizer_tasks(status,next_at,created_at)`;
+  await sql`CREATE INDEX IF NOT EXISTS organizer_task_assets_state_idx ON organizer_task_assets(task,state,asset)`;
+  await sql`CREATE TABLE IF NOT EXISTS organizer_suggestions (
+    id uuid PRIMARY KEY,
+    owner uuid NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+    asset uuid NOT NULL,
+    kind text NOT NULL,
+    status text NOT NULL DEFAULT 'pending',
+    asset_revision bigint NOT NULL DEFAULT 0,
+    evidence_revision text NOT NULL,
+    before_value jsonb NOT NULL DEFAULT '{}',
+    after_value jsonb NOT NULL DEFAULT '{}',
+    locked_fields jsonb NOT NULL DEFAULT '[]',
+    evidence jsonb NOT NULL DEFAULT '[]',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`;
+  await sql`CREATE INDEX IF NOT EXISTS organizer_suggestions_owner_idx ON organizer_suggestions(owner,status,updated_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS organizer_suggestions_asset_idx ON organizer_suggestions(owner,asset,updated_at DESC)`;
+  await sql`CREATE TABLE IF NOT EXISTS organizer_provider_settings (
+    id int PRIMARY KEY CHECK(id=1),
+    values jsonb NOT NULL DEFAULT '{}',
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`;
+  await sql`INSERT INTO organizer_schema(version) VALUES(6) ON CONFLICT DO NOTHING`;
+  }
+  // Task leases and revisit bookkeeping postdate schema version 6; existing
+  // databases get the same additive columns on every idempotent connect.
+  await sql`ALTER TABLE organizer_tasks ADD COLUMN IF NOT EXISTS lease_token uuid`;
+  await sql`ALTER TABLE organizer_tasks ADD COLUMN IF NOT EXISTS lease_until timestamptz`;
+  await sql`ALTER TABLE organizer_task_assets ADD COLUMN IF NOT EXISTS enqueued_revision bigint`;
   });
   } catch (error) {
     await sql.end();

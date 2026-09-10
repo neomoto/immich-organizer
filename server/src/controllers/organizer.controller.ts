@@ -69,8 +69,7 @@ export class OrganizerController {
   @Post('search')
   @Authenticated()
   search(@Auth() auth: AuthDto, @Body() body: OrganizerBody) {
-    this.service.session(auth);
-    return this.service.forward(auth.user.id, '/search', 'POST', body);
+    return this.service.search(auth, body);
   }
 
   @Get('suggestions')
@@ -127,6 +126,13 @@ export class OrganizerController {
     return this.service.forward(auth.user.id, `/tasks/${id}`);
   }
 
+  @Post('tasks')
+  @Authenticated()
+  createTask(@Auth() auth: AuthDto, @Body() body: OrganizerBody) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, '/tasks', 'POST', body);
+  }
+
   @Get('tasks/:id/assets')
   @Authenticated()
   taskAssets(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto, @Query() query: Record<string, string>) {
@@ -152,6 +158,13 @@ export class OrganizerController {
   resumeTask(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
     this.service.session(auth);
     return this.service.forward(auth.user.id, `/tasks/${id}/resume`, 'POST', {});
+  }
+
+  @Post('tasks/:id/retry')
+  @Authenticated()
+  retryTask(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/tasks/${id}/retry`, 'POST', {});
   }
 
   @Get('admin/provider')

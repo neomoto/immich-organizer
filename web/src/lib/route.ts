@@ -55,6 +55,7 @@ export const Route = {
 
   // family library
   collections: () => '/collections',
+  keeper: () => '/keeper',
   activity: () => '/activity',
 
   // buy

@@ -5,6 +5,7 @@ import { ZodSerializationException, ZodValidationException } from 'nestjs-zod';
 import { ZodError } from 'zod';
 import { ImmichHeader } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { ORGANIZER_FORWARD_ERROR } from 'src/services/organizer-contract.js';
 import { isHttpException, onRouteError } from 'src/utils/logger.js';
 
 @Catch()
@@ -56,8 +57,12 @@ export class GlobalExceptionFilter implements ExceptionFilter<Error> {
         }
       }
 
-      // remove fields injected by NestJS that duplicate the HTTP response line
-      delete body['error'];
+      // Keep Organizer's machine-readable `{ code, error }` contract intact.
+      // Other Nest exceptions still omit the default `error` label because it
+      // duplicates the HTTP response line.
+      if (!(error as Error & { [ORGANIZER_FORWARD_ERROR]?: boolean })[ORGANIZER_FORWARD_ERROR]) {
+        delete body['error'];
+      }
       delete body['statusCode'];
       return { status, body };
     }

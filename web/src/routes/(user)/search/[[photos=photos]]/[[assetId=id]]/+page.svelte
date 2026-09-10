@@ -1,9 +1,10 @@
 <script lang="ts">
+  import type { Snapshot } from '@sveltejs/kit';
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import ActionMenuItem from '$lib/components/ActionMenuItem.svelte';
   import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
-  import OnEvents from '$lib/components/OnEvents.svelte';
+  import { organizerSearch, type SearchFilters, type SearchResponse } from '$lib/components/organizer/api';
   import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
   import ControlAppBar from '$lib/components/shared-components/ControlAppBar.svelte';
   import GalleryViewer from '$lib/components/shared-components/gallery-viewer/GalleryViewer.svelte';
@@ -19,33 +20,55 @@
   import AssetSelectControlBar from '$lib/components/timeline/AssetSelectControlBar.svelte';
   import { QueryParameter } from '$lib/constants';
   import { assetMultiSelectManager } from '$lib/managers/asset-multi-select-manager.svelte';
-  import { featureFlagsManager } from '$lib/managers/feature-flags-manager.svelte';
+  import { authManager } from '$lib/managers/auth-manager.svelte';
   import { searchManager } from '$lib/managers/search-manager.svelte';
-  import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import type { Viewport } from '$lib/managers/timeline-manager/types';
   import { Route } from '$lib/route';
   import { getAssetBulkActions } from '$lib/services/asset.service';
-  import { lang, locale } from '$lib/stores/preferences.store';
-  import { handlePromiseError } from '$lib/utils';
+  import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
+  import { locale } from '$lib/stores/preferences.store';
   import { parseUtcDate } from '$lib/utils/date-time';
-  import { handleError } from '$lib/utils/handle-error';
   import { isAlbumsRoute, isPeopleRoute } from '$lib/utils/navigation';
   import { toTimelineAsset } from '$lib/utils/timeline-util';
   import {
-    type AlbumResponseDto,
-    type AssetResponseDto,
-    AssetVisibility,
+    getAssetInfo,
     getPerson,
     getTagById,
+    type AssetResponseDto,
     type MetadataSearchDto,
-    searchAssets,
-    searchSmart,
     type SmartSearchDto,
   } from '@immich/sdk';
   import { ActionButton, CommandPaletteDefaultProvider, Icon, IconButton, LoadingSpinner } from '@immich/ui';
   import { mdiArrowLeft, mdiClose, mdiDotsVertical, mdiImageOffOutline, mdiSelectAll } from '@mdi/js';
   import { onMount, tick, untrack } from 'svelte';
   import { t } from 'svelte-i18n';
+
+  const PAGE_LIMIT = 48;
+  // The worker contract requires a non-empty query. A stop-word-only filler
+  // keeps filter-only searches on the worker's filtered-browsing path (zero
+  // lexical tokens) instead of inventing matches out of the filter values.
+  const FILTER_ONLY_QUERY = 'show my';
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const LEGACY_TEXT_KEYS = ['originalFileName', 'description', 'ocr', 'originalPath', 'make', 'model', 'lensModel'];
+
+  type LegacySearchTerms = MetadataSearchDto & Pick<SmartSearchDto, 'query' | 'queryAssetId'>;
+  type SearchMode = 'fresh' | 'refine' | 'more';
+
+  interface SearchPageSnapshot {
+    query: string;
+    urlTerms: Record<string, unknown>;
+    urlFilters: SearchFilters;
+    effectiveFilters: SearchFilters;
+    removedFilterKeys: string[];
+    activeRequestFilters: SearchFilters;
+    response: SearchResponse | null;
+    assets: AssetResponseDto[];
+    hasSearched: boolean;
+    error: string;
+    notice: string;
+    scrollY: number;
+    urlKey: string;
+  }
 
   const viewport: Viewport = $state({ width: 0, height: 0 });
   let searchResultsElement: HTMLElement | undefined = $state();
@@ -55,61 +78,97 @@
   // manually and navigate back to that.
   let previousRoute = $state<string>(Route.explore());
 
-  let nextPage = $state(1);
-  let searchResultAlbums: AlbumResponseDto[] = $state([]);
-  let searchResultAssets: AssetResponseDto[] = $state([]);
-  let isLoading = $state(true);
+  let query = $state('');
+  let urlTerms = $state<Record<string, unknown>>({});
+  let urlFilters = $state<SearchFilters>({});
+  // Effective interpretation filters minus user-removed keys (M-17): chip
+  // removals are local overrides, never re-inferred from the raw query.
+  let effectiveFilters = $state<SearchFilters>({});
+  let removedFilterKeys = $state<string[]>([]);
+  let activeRequestFilters = $state<SearchFilters>({});
+  let response = $state<SearchResponse | null>(null);
+  let assets = $state<AssetResponseDto[]>([]);
+  let hasSearched = $state(false);
+  let isLoading = $state(false);
+  let loadingMore = $state(false);
+  let error = $state('');
+  let notice = $state('');
   let scrollY = $state(0);
   let scrollYHistory = 0;
 
-  type SearchTerms = MetadataSearchDto & Pick<SmartSearchDto, 'query' | 'queryAssetId'>;
-  let searchQuery = $derived(page.url.searchParams.get(QueryParameter.QUERY));
-  let smartSearchEnabled = $derived(featureFlagsManager.value.smartSearch);
-  let terms = $derived<SearchTerms>(searchQuery ? JSON.parse(searchQuery) : {});
-  let searchTermKeys = $derived(getObjectKeys(terms));
+  // Stale-response guard (M-18): only the newest request generation may write
+  // results, cursor, or loading state. Superseded requests are also aborted.
+  let requestGeneration = 0;
+  let requestController: AbortController | undefined;
+  let lastStartedUrlKey: string | undefined;
   let hadSearchSelection = false;
 
-  function getKeeperSearchContext() {
-    const source = terms as Record<string, unknown>;
-    const filters: import('$lib/components/organizer/contracts').SearchFilters = {};
-    const rawSearchNotes: string[] = [];
-    const takenAfter = typeof source.takenAfter === 'string' ? source.takenAfter : undefined;
-    const takenBefore = typeof source.takenBefore === 'string' ? source.takenBefore : undefined;
-    const isDateOnly = (value: string | undefined): value is string => !!value && /^\d{4}-\d{2}-\d{2}$/.test(value);
-    if (isDateOnly(takenAfter) && isDateOnly(takenBefore)) {
-      filters.date = { from: takenAfter, to: takenBefore, precision: 'range' };
-    } else {
-      if (takenAfter) {
-        rawSearchNotes.push(`taken after ${takenAfter}`);
-      }
-      if (takenBefore) {
-        rawSearchNotes.push(`taken before ${takenBefore}`);
-      }
+  const searchParam = $derived(page.url.searchParams.get(QueryParameter.QUERY) ?? '');
+  const interpretation = $derived(response?.interpretation);
+  const filterEntries = $derived(Object.entries(effectiveFilters) as [keyof SearchFilters, unknown][]);
+
+  /**
+   * Decode the shared `?query=` contract: either the JSON metadata/smart
+   * search DTO produced by SearchBar, SearchFilterModal, Places, and camera
+   * links, or plain free text.
+   */
+  function decodeSearchUrl(value: string): { query: string; filters: SearchFilters; terms: Record<string, unknown> } {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return { query: '', filters: {}, terms: {} };
     }
-    if (typeof source.city === 'string' || typeof source.state === 'string' || typeof source.country === 'string') {
-      const location = [source.city, source.state, source.country]
-        .filter((value): value is string => typeof value === 'string' && value.length > 0)
-        .join(', ');
-      if (location) {
-        filters.location = location;
-      }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { query: trimmed, filters: {}, terms: {} };
     }
-    if (Array.isArray(source.albumIds)) {
-      const albumIds = source.albumIds.filter((value): value is string => typeof value === 'string');
-      if (albumIds.length > 0) {
-        filters.albumIds = albumIds;
-      }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { query: trimmed, filters: {}, terms: {} };
     }
-    if (Array.isArray(source.personIds)) {
-      const personIds = source.personIds.filter((value): value is string => typeof value === 'string');
-      if (personIds.length > 0) {
-        filters.personIds = personIds;
-      }
+    const terms = parsed as Record<string, unknown>;
+    return { ...organizerSearchFrom(terms), terms };
+  }
+
+  /** Map the legacy metadata search terms onto the organizer search model. */
+  function organizerSearchFrom(source: Record<string, unknown>): { query: string; filters: SearchFilters } {
+    const filters: SearchFilters = {};
+    const text: string[] = [];
+
+    const stringValue = (key: string) => {
+      const value = source[key];
+      return typeof value === 'string' && value.trim() ? value : undefined;
+    };
+    const dateOnly = (key: string) => {
+      const value = stringValue(key);
+      return value && /^\d{4}-\d{2}-\d{2}/u.test(value) ? value.slice(0, 10) : undefined;
+    };
+
+    const takenAfter = dateOnly('takenAfter');
+    const takenBefore = dateOnly('takenBefore');
+    if (takenAfter || takenBefore) {
+      // Open-ended legacy ranges stay honest through sentinel bounds instead
+      // of leaking date noise into the free-text query.
+      filters.date = {
+        from: takenAfter ?? '0001-01-01',
+        to: takenBefore ?? '9999-12-31',
+        precision: 'range',
+      };
     }
-    if (Array.isArray(source.tagIds)) {
-      const tagIds = source.tagIds.filter((value): value is string => typeof value === 'string');
-      if (tagIds.length > 0) {
-        filters.tagIds = tagIds;
+
+    const location = ['city', 'state', 'country']
+      .map((key) => stringValue(key))
+      .filter((value): value is string => !!value)
+      .join(', ');
+    if (location) {
+      filters.location = location;
+    }
+    for (const key of ['albumIds', 'personIds', 'tagIds'] as const) {
+      const ids = Array.isArray(source[key])
+        ? (source[key] as unknown[]).filter((id): id is string => typeof id === 'string' && UUID.test(id))
+        : [];
+      if (ids.length > 0) {
+        filters[key] = ids;
       }
     }
     if (source.type === 'IMAGE' || source.type === 'VIDEO') {
@@ -118,11 +177,186 @@
     if (typeof source.isFavorite === 'boolean') {
       filters.favorite = source.isFavorite;
     }
-    return {
-      ...(typeof source.query === 'string' && source.query && { query: [source.query, ...rawSearchNotes].join(' ') }),
-      ...(typeof source.query !== 'string' && rawSearchNotes.length > 0 && { query: rawSearchNotes.join(' ') }),
-      ...(Object.keys(filters).length > 0 && { filters }),
+    if (typeof source.isArchived === 'boolean') {
+      filters.archived = source.isArchived;
+    }
+
+    const freeText = stringValue('query');
+    if (freeText) {
+      text.push(freeText);
+    }
+    for (const key of LEGACY_TEXT_KEYS) {
+      const value = stringValue(key);
+      if (value) {
+        text.push(value);
+      }
+    }
+    return { query: text.join(' ').trim(), filters };
+  }
+
+  function omitFilters(filters: SearchFilters, keys: string[]): SearchFilters {
+    const next = { ...filters };
+    for (const key of keys) {
+      delete next[key as keyof SearchFilters];
+    }
+    return next;
+  }
+
+  /**
+   * Organizer search results carry private summaries; hydrate the full assets
+   * (same call the deep-link loader uses) so GalleryViewer, the asset viewer,
+   * and the bulk actions have everything they need. Result order is kept.
+   */
+  async function hydrateAssets(ids: string[], generation: number, append: boolean) {
+    const unique = [...new Set(ids)];
+    const hydrated: AssetResponseDto[] = [];
+    const CHUNK_SIZE = 8;
+    for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+      if (generation !== requestGeneration) {
+        return;
+      }
+      const chunk = await Promise.all(
+        unique.slice(offset, offset + CHUNK_SIZE).map(async (id) => {
+          try {
+            return await getAssetInfo({ ...authManager.params, id });
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const asset of chunk) {
+        if (asset) {
+          hydrated.push(asset);
+        }
+      }
+    }
+    if (generation !== requestGeneration) {
+      return;
+    }
+    assets = append ? [...assets, ...hydrated] : hydrated;
+  }
+
+  async function runSearch(mode: SearchMode) {
+    if (mode === 'more' && (isLoading || loadingMore || !response?.searchId || !response.nextCursor)) {
+      return;
+    }
+    const text = query.trim();
+    if (mode === 'fresh' && !text && Object.keys(urlFilters).length === 0) {
+      // A bare /search stays idle instead of browsing the whole library.
+      requestGeneration += 1;
+      requestController?.abort();
+      hasSearched = false;
+      response = null;
+      assets = [];
+      effectiveFilters = {};
+      removedFilterKeys = [];
+      activeRequestFilters = {};
+      error = '';
+      notice = '';
+      assetMultiSelectManager.clear();
+      return;
+    }
+
+    const requestFilters =
+      mode === 'fresh' ? urlFilters : mode === 'refine' ? { ...effectiveFilters } : activeRequestFilters;
+    const previous = response;
+    const generation = ++requestGeneration;
+    requestController?.abort();
+    const controller = new AbortController();
+    requestController = controller;
+
+    if (mode === 'more') {
+      loadingMore = true;
+    } else {
+      isLoading = true;
+      hasSearched = true;
+      assets = [];
+      response = null;
+      error = '';
+      notice = '';
+      assetMultiSelectManager.clear();
+    }
+
+    try {
+      const next = await organizerSearch(
+        {
+          query: text || FILTER_ONLY_QUERY,
+          filters: requestFilters,
+          limit: PAGE_LIMIT,
+          ...(mode !== 'fresh' && previous?.searchId && { searchId: previous.searchId }),
+          ...(mode === 'more' && previous?.nextCursor && { cursor: previous.nextCursor }),
+        },
+        controller.signal,
+      );
+      if (generation !== requestGeneration) {
+        return;
+      }
+      response = next;
+      activeRequestFilters = requestFilters;
+      if (mode !== 'more') {
+        // Keep user removals authoritative over re-inferred filters.
+        effectiveFilters = omitFilters(next.interpretation.filters, removedFilterKeys);
+      }
+      if (next.fallback) {
+        notice = 'AI interpretation is unavailable. Native photo search is still showing authorized matches.';
+      }
+      await hydrateAssets(
+        next.results.map((result) => result.asset.id),
+        generation,
+        mode === 'more',
+      );
+    } catch (error_) {
+      if (generation !== requestGeneration) {
+        return;
+      }
+      error = error_ instanceof Error && error_.message ? error_.message : $t('loading_search_results_failed');
+    } finally {
+      if (generation === requestGeneration) {
+        isLoading = false;
+        loadingMore = false;
+      }
+    }
+  }
+
+  /** Removing an inferred chip refines the existing search (searchId + the
+   * remaining explicit filters); it never re-runs the raw query, which would
+   * re-infer and restore the chip. */
+  function removeFilter(key: keyof SearchFilters) {
+    if (!removedFilterKeys.includes(key)) {
+      removedFilterKeys = [...removedFilterKeys, key];
+    }
+    effectiveFilters = omitFilters(effectiveFilters, [key]);
+    assetMultiSelectManager.clear();
+    void runSearch('refine');
+  }
+
+  function getFilterLabel(key: keyof SearchFilters) {
+    const keyMap: Partial<Record<keyof SearchFilters, string>> = {
+      date: $t('date'),
+      location: $t('location'),
+      mediaType: $t('media_type'),
+      favorite: $t('favorite'),
+      archived: $t('archive'),
+      albumIds: $t('albums'),
+      personIds: $t('people'),
+      tagIds: $t('tags'),
     };
+    return keyMap[key] || key;
+  }
+
+  function readableDateRange(date: { from: string; to: string }) {
+    const hasFrom = Number(date.from.slice(0, 4)) > 1000;
+    const hasTo = Number(date.to.slice(0, 4)) < 9000;
+    if (hasFrom && hasTo) {
+      return `${getHumanReadableDate(date.from)} – ${getHumanReadableDate(date.to)}`;
+    }
+    if (hasFrom) {
+      return `after ${getHumanReadableDate(date.from)}`;
+    }
+    if (hasTo) {
+      return `before ${getHumanReadableDate(date.to)}`;
+    }
+    return '';
   }
 
   $effect(() => {
@@ -132,21 +366,40 @@
     if (selectedAssetIds.length > 0) {
       hadSearchSelection = true;
     }
-    const search = getKeeperSearchContext();
+    const hasSearch = !!query.trim() || Object.keys(effectiveFilters).length > 0;
     const currentAssetId = page.params.assetId;
     const contextPatch = {
       ...(currentAssetId && { currentAssetId }),
-      search: Object.keys(search).length > 0 ? search : undefined,
+      search: hasSearch
+        ? {
+            ...(response?.searchId && { searchId: response.searchId }),
+            query: query.trim() || FILTER_ONLY_QUERY,
+            filters: { ...effectiveFilters },
+          }
+        : undefined,
       ...((selectedAssetIds.length > 0 || hadSearchSelection) && { selectedAssetIds }),
     };
     untrack(() => familyKeeperStore.updateContext(contextPatch));
   });
 
+  // URL-driven search (H-09): decode `?query=` (JSON terms or plain text),
+  // initialize state from it, and re-run whenever it changes — including
+  // filter-only searches. `lastStartedUrlKey` keeps each URL occurrence
+  // single-run and lets snapshot restores (M-31) skip a redundant request.
   $effect(() => {
-    // we want this to *only* be reactive on `terms`
-    // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-    terms;
-    untrack(() => handlePromiseError(onSearchQueryUpdate()));
+    const urlKey = searchParam;
+    if (urlKey === lastStartedUrlKey) {
+      return;
+    }
+    lastStartedUrlKey = urlKey;
+    const decoded = decodeSearchUrl(urlKey);
+    query = decoded.query;
+    urlTerms = decoded.terms;
+    urlFilters = decoded.filters;
+    searchManager.setQuery(urlTerms as Parameters<typeof searchManager.setQuery>[0]);
+    removedFilterKeys = [];
+    effectiveFilters = {};
+    untrack(() => void runSearch('fresh'));
   });
 
   $effect(() => {
@@ -179,9 +432,49 @@
       });
   });
 
+  /** Back navigation (M-31): restore the prior search without a remount or a
+   * new worker request, including the scroll position. */
+  export const snapshot: Snapshot<SearchPageSnapshot> = {
+    capture: () => ({
+      query,
+      urlTerms,
+      urlFilters,
+      effectiveFilters,
+      removedFilterKeys,
+      activeRequestFilters,
+      response,
+      assets,
+      hasSearched,
+      error,
+      notice,
+      scrollY: scrollYHistory,
+      urlKey: lastStartedUrlKey ?? '',
+    }),
+    restore: (value) => {
+      // Supersede any in-flight request for this URL.
+      requestGeneration += 1;
+      requestController?.abort();
+      query = value.query;
+      urlTerms = value.urlTerms;
+      urlFilters = value.urlFilters;
+      effectiveFilters = value.effectiveFilters;
+      removedFilterKeys = value.removedFilterKeys;
+      activeRequestFilters = value.activeRequestFilters;
+      response = value.response;
+      assets = value.assets;
+      hasSearched = value.hasSearched;
+      error = value.error;
+      notice = value.notice;
+      scrollYHistory = value.scrollY;
+      lastStartedUrlKey = value.urlKey;
+      isLoading = false;
+      loadingMore = false;
+    },
+  };
+
   const onAssetDelete = (assetIds: string[]) => {
     const assetIdSet = new Set(assetIds);
-    searchResultAssets = searchResultAssets.filter((asset: AssetResponseDto) => !assetIdSet.has(asset.id));
+    assets = assets.filter((asset) => !assetIdSet.has(asset.id));
   };
 
   const handleSetVisibility = (assetIds: string[]) => {
@@ -190,45 +483,22 @@
   };
 
   const handleSelectAll = () => {
-    assetMultiSelectManager.selectAssets(searchResultAssets.map((asset) => toTimelineAsset(asset)));
+    assetMultiSelectManager.selectAssets(assets.map((asset) => toTimelineAsset(asset)));
   };
 
-  async function onSearchQueryUpdate() {
-    nextPage = 1;
-    searchResultAssets = [];
-    searchResultAlbums = [];
-    await loadNextPage(true);
-  }
+  const loadNextPage = () => {
+    void runSearch('more');
+  };
 
-  // eslint-disable-next-line svelte/valid-prop-names-in-kit-pages
-  export const loadNextPage = async (force?: boolean) => {
-    if (!nextPage || (isLoading && !force)) {
-      return;
-    }
-    isLoading = true;
+  const onSearchReload = () => {
+    void runSearch('fresh');
+  };
 
-    const searchDto: SearchTerms = {
-      page: nextPage,
-      withExif: true,
-      ...terms,
-    };
-
-    try {
-      const { albums, assets } =
-        ('query' in searchDto || 'queryAssetId' in searchDto) && smartSearchEnabled
-          ? await searchSmart({
-              smartSearchDto: { visibility: AssetVisibility.Timeline, ...searchDto, language: $lang },
-            })
-          : await searchAssets({ metadataSearchDto: { visibility: AssetVisibility.Timeline, ...searchDto } });
-
-      searchResultAlbums.push(...albums.items);
-      searchResultAssets.push(...assets.items);
-
-      nextPage = Number(assets.nextPage) || 0;
-    } catch (error) {
-      handleError(error, $t('loading_search_results_failed'));
-    } finally {
-      isLoading = false;
+  // While a continuation is pending, block new search submissions (M-18).
+  const blockSubmitWhileLoadingMore = (event: KeyboardEvent) => {
+    if (loadingMore && event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
     }
   };
 
@@ -242,32 +512,6 @@
       },
       { locale: $locale },
     );
-  }
-
-  function getHumanReadableSearchKey(key: keyof SearchTerms): string {
-    const keyMap: Partial<Record<keyof SearchTerms, string>> = {
-      takenAfter: $t('start_date'),
-      takenBefore: $t('end_date'),
-      visibility: $t('in_archive'),
-      isFavorite: $t('favorite'),
-      isNotInAlbum: $t('not_in_any_album'),
-      type: $t('media_type'),
-      query: $t('context'),
-      city: $t('city'),
-      country: $t('country'),
-      state: $t('state'),
-      make: $t('camera_brand'),
-      model: $t('camera_model'),
-      lensModel: $t('lens_model'),
-      personIds: $t('people'),
-      tagIds: $t('tags'),
-      originalFileName: $t('file_name_text'),
-      originalPath: $t('full_path_or_folder'),
-      description: $t('description'),
-      queryAssetId: $t('query_asset_id'),
-      ocr: $t('ocr'),
-    };
-    return keyMap[key] || key;
   }
 
   async function getPersonName(personIds: string[]) {
@@ -286,10 +530,7 @@
     return personNames.join(', ');
   }
 
-  async function getTagNames(tagIds: string[] | null) {
-    if (tagIds === null) {
-      return $t('untagged');
-    }
+  async function getTagNames(tagIds: string[]) {
     const tagNames = await Promise.all(
       tagIds.map(async (tagId) => {
         const tag = await getTagById({ id: tagId });
@@ -301,65 +542,40 @@
     return tagNames.join(', ');
   }
 
-  const onAlbumAddAssets = ({ assetIds }: { assetIds: string[] }) => {
-    assetMultiSelectManager.clear();
-
-    if (terms.isNotInAlbum) {
-      const assetIdSet = new Set(assetIds);
-      searchResultAssets = searchResultAssets.filter((asset) => !assetIdSet.has(asset.id));
-    }
-  };
-
-  function getObjectKeys<T extends object>(obj: T): (keyof T)[] {
-    return Object.keys(obj) as (keyof T)[];
-  }
-
-  function removeFilter(key: keyof SearchTerms) {
-    delete terms[key];
-    assetMultiSelectManager.clear();
-    void goto(Route.search(terms));
-    searchManager.setQuery(terms);
-  }
-
-  onMount(() => searchManager.setQuery(terms));
+  onMount(() => searchManager.setQuery(urlTerms as Parameters<typeof searchManager.setQuery>[0]));
 </script>
 
 <svelte:window bind:scrollY />
 
-<OnEvents {onAlbumAddAssets} />
-
-{#if searchTermKeys.length > 0}
+{#if filterEntries.length > 0}
   <section id="search-chips" class="mx-auto mt-24 w-full max-w-7xl px-4 sm:px-8 lg:px-12">
     <div class="flex w-full flex-wrap place-content-center place-items-center gap-2.5 sm:gap-3">
-      {#each searchTermKeys as searchKey (searchKey)}
-        {@const value = terms[searchKey]}
+      {#each filterEntries as [filterKey, filterValue] (filterKey)}
         <div
           class="inline-flex max-w-full items-center rounded-full bg-primary/10 py-1 ps-1 pe-1 text-xs text-primary ring-1 ring-primary/15 transition-shadow hover:ring-primary/25 dark:bg-immich-dark-primary/15 dark:text-immich-dark-primary dark:ring-immich-dark-primary/20 dark:hover:ring-immich-dark-primary/30"
         >
           <span
             class="shrink-0 rounded-full bg-primary px-3 py-1.5 font-medium text-light dark:bg-immich-dark-primary dark:text-immich-dark-gray"
           >
-            {getHumanReadableSearchKey(searchKey as keyof SearchTerms)}
+            {getFilterLabel(filterKey)}
           </span>
 
-          {#if value !== true}
+          {#if filterValue !== true}
             <span class="max-w-[min(36rem,55vw)] min-w-0 truncate px-3 py-1.5 text-immich-fg dark:text-immich-dark-fg">
-              {#if (searchKey === 'takenAfter' || searchKey === 'takenBefore') && typeof value === 'string'}
-                {getHumanReadableDate(value)}
-              {:else if searchKey === 'personIds' && Array.isArray(value)}
-                {#await getPersonName(value) then personName}
+              {#if filterKey === 'date' && filterValue && typeof filterValue === 'object'}
+                {readableDateRange(filterValue as { from: string; to: string })}
+              {:else if filterKey === 'personIds' && Array.isArray(filterValue)}
+                {#await getPersonName(filterValue) then personName}
                   {personName}
                 {/await}
-              {:else if searchKey === 'tagIds' && (Array.isArray(value) || value === null)}
-                {#await getTagNames(value) then tagNames}
+              {:else if filterKey === 'tagIds' && Array.isArray(filterValue)}
+                {#await getTagNames(filterValue) then tagNames}
                   {tagNames}
                 {/await}
-              {:else if searchKey === 'rating'}
-                {$t('rating_count', { values: { count: value ?? 0 } })}
-              {:else if value === null || value === ''}
+              {:else if filterValue === null || filterValue === undefined || filterValue === ''}
                 {$t('unknown')}
               {:else}
-                {value}
+                {filterValue}
               {/if}
             </span>
           {/if}
@@ -369,13 +585,34 @@
             class="ms-0.5 flex size-7 shrink-0 items-center justify-center rounded-full text-primary outline-offset-2 outline-immich-primary transition-colors hover:bg-primary/15 focus-visible:outline-2 dark:text-immich-dark-primary dark:outline-immich-dark-primary dark:hover:bg-immich-dark-primary/20"
             aria-label={$t('remove_filter')}
             title={$t('remove_filter')}
-            onclick={() => removeFilter(searchKey)}
+            onclick={() => removeFilter(filterKey)}
           >
             <Icon icon={mdiClose} size="14" />
           </button>
         </div>
       {/each}
     </div>
+  </section>
+{/if}
+
+{#if error || notice || response}
+  <section
+    class="mx-auto mt-4 w-full max-w-7xl px-4 text-sm text-immich-fg/70 dark:text-immich-dark-fg/70 sm:px-8 lg:px-12"
+    aria-live="polite"
+  >
+    {#if error}
+      <p class="text-red-600 dark:text-red-400" role="alert">{error}</p>
+    {/if}
+    {#if notice}
+      <p role="status">{notice}</p>
+    {/if}
+    {#if response}
+      <p class="mt-1">
+        {assets.length} results{response.nextCursor ? ' so far' : ''}{interpretation
+          ? ` · ${interpretation.confidence || 'medium'} confidence · ${interpretation.source}`
+          : ''}
+      </p>
+    {/if}
   </section>
 {/if}
 
@@ -386,22 +623,29 @@
   bind:this={searchResultsElement}
 >
   <section id="search-content">
-    {#if searchResultAssets.length > 0}
+    {#if assets.length > 0}
       <GalleryViewer
-        assets={searchResultAssets}
+        bind:assets
         assetInteraction={assetMultiSelectManager}
         onEndReached={loadNextPage}
         showArchiveIcon={true}
         {viewport}
-        onReload={onSearchQueryUpdate}
+        onReload={onSearchReload}
         slidingWindowOffset={searchResultsElement.offsetTop}
       />
     {:else if !isLoading}
       <div class="flex min-h-[calc(66vh-11rem)] w-full place-content-center items-center dark:text-white">
         <div class="flex flex-col content-center items-center text-center">
           <Icon icon={mdiImageOffOutline} size="3.5em" />
-          <p class="mt-5 text-3xl font-medium">{$t('no_results')}</p>
-          <p class="text-base font-normal">{$t('no_results_description')}</p>
+          {#if hasSearched}
+            <p class="mt-5 text-3xl font-medium">{$t('no_results')}</p>
+            <p class="text-base font-normal">{$t('no_results_description')}</p>
+          {:else}
+            <p class="mt-5 text-3xl font-medium">Search is ready</p>
+            <p class="text-base font-normal">
+              Type a description to find photos across your authorized library. Typing never starts analysis or edits.
+            </p>
+          {/if}
         </div>
       </div>
     {/if}
@@ -435,7 +679,7 @@
               removeFavorite={assetMultiSelectManager.isAllFavorite}
               onFavorite={(ids, isFavorite) => {
                 for (const id of ids) {
-                  const asset = searchResultAssets.find((asset) => asset.id === id);
+                  const asset = assets.find((asset) => asset.id === id);
                   if (asset) {
                     asset.isFavorite = isFavorite;
                   }
@@ -452,7 +696,7 @@
               <ArchiveAction menuItem unarchive={assetMultiSelectManager.isAllArchived} />
               <SetVisibilityAction menuItem onVisibilitySet={handleSetVisibility} />
               <ActionMenuItem action={Actions.Tag} />
-              <DeleteAssets menuItem {onAssetDelete} onUndoDelete={onSearchQueryUpdate} />
+              <DeleteAssets menuItem {onAssetDelete} onUndoDelete={onSearchReload} />
               <hr />
               <ActionMenuItem action={Actions.RegenerateThumbnailJob} />
               <ActionMenuItem action={Actions.RefreshMetadataJob} />
@@ -469,7 +713,12 @@
           {#snippet trailing()}
             <GlobalKeeperAction />
           {/snippet}
-          <div class="mx-auto w-full max-w-2xl pe-2">
+          <div
+            class="mx-auto w-full max-w-2xl pe-2"
+            aria-disabled={loadingMore}
+            class:search-bar-locked={loadingMore}
+            onkeydowncapture={blockSubmitWhileLoadingMore}
+          >
             <SearchBar grayTheme={false} />
           </div>
         </ControlAppBar>
@@ -477,3 +726,11 @@
     {/if}
   </section>
 </section>
+
+<style>
+  /* Disable search submission while a continuation is pending (M-18). */
+  .search-bar-locked :global(button[type='submit']) {
+    opacity: 0.5;
+    pointer-events: none;
+  }
+</style>

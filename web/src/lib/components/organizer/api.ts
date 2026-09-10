@@ -4,6 +4,8 @@ import type {
   KeeperContext,
   KeeperMessageRequest,
   OrganizerTask,
+  OrganizerActivityPage,
+  KeeperTaskRequest,
   ProviderConnectionTestResponse,
   ProviderSettingsStatus,
   ProviderSettingsWrite,
@@ -53,7 +55,7 @@ export interface Run {
 }
 export interface OrganizerStatus {
   connected: boolean;
-  settings: Record<string, boolean | number>;
+  settings: Record<string, boolean | number | string>;
   counts: { status: string; count: number }[];
   usage: { day: string; calls: number }[];
   runs: Run[];
@@ -204,6 +206,10 @@ export function organizerTask(id: string, signal?: AbortSignal) {
   return organizer<OrganizerTask>(`/tasks/${id}`, undefined, 'GET', signal);
 }
 
+export function organizerCreateTask(body: KeeperTaskRequest, signal?: AbortSignal) {
+  return organizer<OrganizerTask>('/tasks', body, 'POST', signal);
+}
+
 export function organizerTaskAssets(id: string, cursor?: string, limit = 100, state?: string, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) {
@@ -221,6 +227,20 @@ export function organizerPauseTask(id: string, signal?: AbortSignal) {
 
 export function organizerResumeTask(id: string, signal?: AbortSignal) {
   return organizer<OrganizerTask>(`/tasks/${id}/resume`, {}, 'POST', signal);
+}
+
+export function organizerRetryTask(id: string, signal?: AbortSignal) {
+  return organizer<OrganizerTask>(`/tasks/${id}/retry`, {}, 'POST', signal);
+}
+
+export function organizerTaskStop(id: string, signal?: AbortSignal) {
+  return organizer<OrganizerTask>(`/tasks/${id}/stop`, {}, 'POST', signal);
+}
+
+export function organizerActivityPage(cursor?: string, limit = 50, signal?: AbortSignal) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set('cursor', cursor);
+  return organizer<OrganizerActivityPage>(`/activity?${params}`, undefined, 'GET', signal);
 }
 
 export function keeperEnqueueContextualMessage(sessionId: string, body: KeeperMessageRequest, signal?: AbortSignal) {

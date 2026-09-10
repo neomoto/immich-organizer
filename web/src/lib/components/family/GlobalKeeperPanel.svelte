@@ -72,10 +72,10 @@
     >
       <header class="family-keeper-panel__header">
         <div>
-          <p class="family-keeper-panel__eyebrow">Family library</p>
+          <p class="family-keeper-panel__eyebrow">Background photo care</p>
           <h2 id="family-keeper-title">Keeper</h2>
           <p>
-            Ask about your library from any page. Keeper remembers the conversation and keeps work moving if you leave.
+            Review proposals, start structured photo tasks, and check progress while you keep browsing.
           </p>
         </div>
         <IconButton
