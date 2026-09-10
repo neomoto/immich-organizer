@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { connect } from "../src/store.mjs";
 import {
   createSession,
@@ -12,7 +12,7 @@ import {
   requestStop,
   resumeRun,
 } from "../src/keeper/session.mjs";
-import { changeTask, suggestionResult, validateTaskBody } from "../src/family.mjs";
+import { changeTask, mutateSuggestion, suggestionResult, syncSuggestions, validateTaskBody, writeProviderSettings } from "../src/family.mjs";
 import { KeeperHarness } from "../src/keeper/harness.mjs";
 import { withProviderCall } from "../src/keeper/provider.mjs";
 import { validateToolTranscript } from "../src/keeper/provider.mjs";
@@ -42,6 +42,9 @@ async function cleanup({ sql, owner, other }) {
   await sql`DELETE FROM usage WHERE owner IN (${owner},${other})`;
   await sql`DELETE FROM runs WHERE owner IN (${owner},${other})`;
   await sql`DELETE FROM source_manifests WHERE owner IN (${owner},${other})`;
+  await sql`DELETE FROM organizer_suggestions WHERE owner IN (${owner},${other})`;
+  await sql`DELETE FROM organizer_task_assets USING organizer_tasks WHERE organizer_task_assets.task=organizer_tasks.id AND organizer_tasks.owner IN (${owner},${other})`;
+  await sql`DELETE FROM organizer_tasks WHERE owner IN (${owner},${other})`;
   await sql`DELETE FROM assets WHERE owner IN (${owner},${other})`;
   await sql`DELETE FROM owners WHERE id IN (${owner},${other})`;
   await sql.end();
@@ -228,6 +231,55 @@ test("family task stop is terminal, owner-scoped, and resumable", { skip: !datab
   } finally {
     await cleanup(fixture_);
   }
+});
+
+test("combined suggestion patches respect every field lock they touch", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const assetId = randomUUID();
+    const proposal = { patch: { description: "New caption", latitude: 48.8566, longitude: 2.3522 } };
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${assetId},'hash','{}',${sql.json({ a: 1 })},${sql.json(proposal)},2,'analyzed')`;
+    // Sync creates the suggestion with the worker's own evidence hash; only
+    // then is the location lock added, after the suggestion exists.
+    await syncSuggestions(sql, { id: owner }, assetId);
+    await sql`UPDATE assets SET locks=${sql.json({ location: true })} WHERE owner=${owner} AND id=${assetId}`;
+    const [suggestion] = await sql`SELECT id,asset_revision,evidence_revision FROM organizer_suggestions WHERE owner=${owner} AND asset=${assetId}`;
+    const locked = await mutateSuggestion(sql, {}, { id: owner }, suggestion.id,
+      { expectedRevision: String(suggestion.asset_revision), expectedEvidenceRevision: suggestion.evidence_revision }, "accept");
+    assert.equal(locked.conflict, true);
+    assert.equal(locked.code, "locked");
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("fresh evidence supersedes older pending suggestions of the same kind", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const assetId = randomUUID();
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${assetId},'hash','{}',${sql.json({ a: 1 })},${sql.json({ patch: { description: "First caption" }, tags: [] })},1,'analyzed')`;
+    await syncSuggestions(sql, { id: owner }, null);
+    await sql`UPDATE assets SET result=${sql.json({ a: 2 })},proposal=${sql.json({ patch: { description: "Second caption" } })},revision=2 WHERE owner=${owner} AND id=${assetId}`;
+    await syncSuggestions(sql, { id: owner }, null);
+    const rows = await sql`SELECT after_value->>'description' caption,status FROM organizer_suggestions WHERE owner=${owner} AND asset=${assetId} ORDER BY asset_revision`;
+    assert.deepEqual(rows.map((row) => [row.caption, row.status]), [
+      ["First caption", "stale"],
+      ["Second caption", "pending"],
+    ]);
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("provider settings reject mode and transport mismatches", async () => {
+  await assert.rejects(() => writeProviderSettings(null, null, { mode: "direct", visionTransport: "http" }, { mode: "zai-coding-plan" }),
+    /mcp vision transport/u);
+  await assert.rejects(() => writeProviderSettings(null, null, { mode: "direct", visionTransport: "http" }, { visionTransport: "mcp" }),
+    /http vision transport/u);
 });
 
 test("registered photo tools expose references, queue durable analysis, and never accept model facts", { skip: !database }, async () => {

@@ -5,6 +5,19 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const OPERATIONS = new Set(["analyze_photos", "check_dates_places", "reprocess_findings"]);
 // Advertised in the UI but not implemented yet; rejected at task creation.
 const COMING_SOON_OPERATIONS = new Set(["group_events", "find_duplicates", "cleanup_candidates"]);
+
+/** Task options can narrow which suggestion kinds a task emits. Absent
+ * options keep the full set for older callers; `check_dates_places` always
+ * narrows to date and location corrections. */
+const OPTION_KINDS = { dates: "date", places: "location", descriptions: "description" };
+const taskKinds = (task) => {
+  if (task.operation === "check_dates_places") return new Set(["date", "location"]);
+  const options = task.options || {};
+  const present = Object.keys(OPTION_KINDS).filter((key) => key in options);
+  if (!present.length) return null;
+  return new Set(present.filter((key) => options[key] !== false).map((key) => OPTION_KINDS[key]));
+};
+
 const TASK_STATUSES = new Set(["queued", "running", "waiting", "paused", "complete", "failed", "stopped"]);
 const SUGGESTION_KINDS = new Set(["description", "date", "location", "tag", "album", "cleanup", "share"]);
 const SUGGESTION_STATUSES = new Set(["pending", "accepted", "dismissed", "stale"]);
@@ -281,24 +294,40 @@ export async function changeTask(sql, owner, taskId, action) {
   const uuidValue = id(taskId, "task");
   const task = await taskRow(sql, owner.id, uuidValue);
   if (!task) return null;
+  const guarded = async (statement, code) => {
+    const rows = await statement;
+    // The read above can race a concurrent completion; every transition is
+    // conditional on the status it was checked against.
+    if (!rows.length) return { conflict: true, code };
+    return null;
+  };
+  let raced;
   if (action === "pause") {
     if (!["queued", "running", "waiting"].includes(task.status)) return { conflict: true, code: "task_not_pausable" };
-    await sql`UPDATE organizer_tasks SET status='paused',updated_at=now(),wait_reason=NULL,lease_token=NULL,lease_until=NULL WHERE owner=${owner.id} AND id=${uuidValue}`;
+    raced = await guarded(sql`UPDATE organizer_tasks SET status='paused',updated_at=now(),wait_reason=NULL,lease_token=NULL,lease_until=NULL
+      WHERE owner=${owner.id} AND id=${uuidValue} AND status=${task.status} RETURNING id`, "task_not_pausable");
   } else if (action === "stop") {
     // Terminal: the processing loop abandons the task at its next member
     // recheck, and resume-from-stopped remains the only way back.
     if (!["queued", "running", "waiting"].includes(task.status)) return { conflict: true, code: "task_not_stoppable" };
-    await sql`UPDATE organizer_tasks SET status='stopped',wait_reason=NULL,ended_at=now(),lease_token=NULL,lease_until=NULL,updated_at=now() WHERE owner=${owner.id} AND id=${uuidValue}`;
+    raced = await guarded(sql`UPDATE organizer_tasks SET status='stopped',wait_reason=NULL,ended_at=now(),lease_token=NULL,lease_until=NULL,updated_at=now()
+      WHERE owner=${owner.id} AND id=${uuidValue} AND status=${task.status} RETURNING id`, "task_not_stoppable");
   } else if (action === "resume") {
     if (!["paused", "waiting", "stopped"].includes(task.status)) return { conflict: true, code: "task_not_resumable" };
-    await sql`UPDATE organizer_tasks SET status='queued',error=NULL,wait_reason=NULL,ended_at=NULL,next_at=now(),updated_at=now() WHERE owner=${owner.id} AND id=${uuidValue}`;
-    await sql`UPDATE organizer_task_assets SET state='queued',error=NULL WHERE task=${uuidValue} AND state IN ('waiting','failed','analyzing')`;
+    raced = await guarded(sql`UPDATE organizer_tasks SET status='queued',error=NULL,wait_reason=NULL,ended_at=NULL,next_at=now(),updated_at=now()
+      WHERE owner=${owner.id} AND id=${uuidValue} AND status=${task.status} RETURNING id`, "task_not_resumable");
   } else if (action === "retry") {
     if (task.status !== "failed" && task.failures < 1) return { conflict: true, code: "task_not_retryable" };
-    await sql`UPDATE organizer_tasks SET status='queued',error=NULL,wait_reason=NULL,ended_at=NULL,next_at=now(),updated_at=now() WHERE owner=${owner.id} AND id=${uuidValue}`;
-    await sql`UPDATE organizer_task_assets SET state='queued',error=NULL WHERE task=${uuidValue} AND state='failed'`;
+    raced = await guarded(sql`UPDATE organizer_tasks SET status='queued',error=NULL,wait_reason=NULL,ended_at=NULL,next_at=now(),updated_at=now()
+      WHERE owner=${owner.id} AND id=${uuidValue} AND status=${task.status} RETURNING id`, "task_not_retryable");
   } else {
     throw new InvalidRequest("Invalid task action");
+  }
+  if (raced) return raced;
+  if (action === "resume") {
+    await sql`UPDATE organizer_task_assets SET state='queued',error=NULL WHERE task=${uuidValue} AND state IN ('waiting','failed','analyzing')`;
+  } else if (action === "retry") {
+    await sql`UPDATE organizer_task_assets SET state='queued',error=NULL WHERE task=${uuidValue} AND state='failed'`;
   }
   await updateTaskCounts(sql, uuidValue);
   return taskResult(await taskRow(sql, owner.id, uuidValue));
@@ -420,9 +449,9 @@ export async function processTask(sql, engine) {
     await sql`UPDATE organizer_tasks SET status='queued',wait_reason=NULL,next_at=now()+interval '2 seconds',lease_token=NULL,lease_until=NULL,updated_at=now()
       WHERE id=${task.id} AND status='running' AND lease_token=${leaseToken}`;
   }
-  if (task.operation === "check_dates_places") {
-    // This operation only proposes date and location corrections.
-    for (const member of members) await syncSuggestions(sql, owner, member.asset, new Set(["date", "location"]));
+  const kinds = taskKinds(task);
+  if (kinds) {
+    for (const member of members) await syncSuggestions(sql, owner, member.asset, kinds);
   } else {
     await syncSuggestions(sql, owner, null);
   }
@@ -479,7 +508,20 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
     if (!existing.length) {
       await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
         VALUES(${suggestionId(owner.id,row.id,row.revision,kind)},${owner.id},${row.id},${kind},'pending',${row.revision},${evidenceRevision},${sql.json(before)},${sql.json(patch)},${sql.json(Object.keys(row.locks || {}).filter((key) => row.locks[key]))},${sql.json(Array.isArray(evidence) ? evidence : [])})
-        ON CONFLICT(id) DO UPDATE SET updated_at=now()`;
+        ON CONFLICT(id) DO UPDATE SET
+          asset_revision=excluded.asset_revision,
+          evidence_revision=excluded.evidence_revision,
+          before_value=excluded.before_value,
+          after_value=excluded.after_value,
+          locked_fields=excluded.locked_fields,
+          evidence=excluded.evidence,
+          status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
+          updated_at=now()`;
+      // Fresh evidence supersedes older pending suggestions of the same kind;
+      // dismissed rows resurface only through the upsert above when their
+      // evidence actually changes.
+      await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
+        WHERE owner=${owner.id} AND asset=${row.id} AND kind=${kind} AND status='pending' AND evidence_revision<>${evidenceRevision}`;
     }
   }
 }
@@ -508,9 +550,13 @@ export async function getSuggestion(sql, owner, suggestionIdValue) {
   return suggestionResult(row);
 }
 
-function fieldLockFor(kind) {
-  return kind === "date" ? "date" : kind === "location" ? "location" : kind === "description" ? "description" : null;
-}
+const PATCH_LOCKS = {
+  description: "description",
+  dateTimeOriginal: "date",
+  latitude: "location",
+  longitude: "location",
+};
+
 
 export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, body, action) {
   const suggestionIdValue_ = id(suggestionIdValue, "suggestion");
@@ -535,8 +581,10 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
     }
     if (action !== "accept") throw new InvalidRequest("Invalid suggestion action");
     if (["share", "cleanup"].includes(row.kind) && body.reviewed !== true) return conflict("review_required", row);
-    const field = fieldLockFor(row.kind);
-    if (!field) return conflict("unsupported_kind", row);
+    // A combined patch (e.g. description + GPS) must respect every field it
+    // touches, not just the lock named by the suggestion kind.
+    const lockedFields = [...new Set(Object.keys(json(row.after_value, {})).map((key) => PATCH_LOCKS[key]).filter(Boolean))];
+    if (!lockedFields.length) return conflict("unsupported_kind", row);
     const [assetRow] = await tx`SELECT * FROM assets WHERE owner=${owner.id} AND id=${row.asset} FOR UPDATE`;
     if (!assetRow) return conflict("access_revoked", row);
     // The suggestion must still describe the current revision of the asset,
@@ -544,7 +592,7 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
     if (String(assetRow.revision) !== String(row.asset_revision)) return conflict("stale_revision", row, { currentRevision: String(assetRow.revision) });
     const evidenceRevision = createHash("sha256").update(JSON.stringify({ result: assetRow.result, proposal: assetRow.proposal })).digest("hex");
     if (evidenceRevision !== row.evidence_revision) return conflict("evidence_changed", row);
-    if (assetRow.locks?.[field]) return conflict("locked", row);
+    if (lockedFields.some((name) => assetRow.locks?.[name])) return conflict("locked", row);
     const before = json(row.before_value, {});
     const after = json(row.after_value, {});
     try {
@@ -684,6 +732,14 @@ export async function writeProviderSettings(sql, box, current, body) {
   if (body.dailyLimit !== undefined) {
     if (!Number.isSafeInteger(body.dailyLimit) || body.dailyLimit < 1 || body.dailyLimit > 100_000) throw new InvalidRequest("Invalid daily limit");
     next.dailyLimit = body.dailyLimit;
+  }
+  // The engine picks its vision path from the mode; a transport label that
+  // disagrees would describe a path that is never taken.
+  const codingPlan = next.mode === "zai-coding-plan";
+  if (codingPlan !== ((next.visionTransport || "http") === "mcp")) {
+    throw new InvalidRequest(codingPlan
+      ? "zai-coding-plan requires the mcp vision transport"
+      : "direct mode requires the http vision transport");
   }
   const stored = { ...next };
   if (stored.key) stored.key = box.seal(stored.key);

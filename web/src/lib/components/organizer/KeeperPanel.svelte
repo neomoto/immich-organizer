@@ -127,8 +127,6 @@
     dates: true,
     places: true,
     descriptions: true,
-    ocr: true,
-    duplicates: true,
     timing: 'now' as 'now' | 'once_later' | 'repeat_schedule',
     at: '',
   });
@@ -500,8 +498,6 @@
           dates: taskForm.dates,
           places: taskForm.places,
           descriptions: taskForm.descriptions,
-          ocr: taskForm.ocr,
-          duplicates: taskForm.duplicates,
           createPrivateEvents: privateEvents,
         },
         timing: { mode: taskForm.timing, ...(taskForm.at && { at: taskForm.at }) },
@@ -837,8 +833,6 @@
           <label><input type="checkbox" bind:checked={taskForm.dates} /> Dates</label><label
             ><input type="checkbox" bind:checked={taskForm.places} /> Places</label
           ><label><input type="checkbox" bind:checked={taskForm.descriptions} /> Descriptions</label><label
-            ><input type="checkbox" bind:checked={taskForm.ocr} /> Text and OCR</label
-          ><label><input type="checkbox" bind:checked={taskForm.duplicates} /> Similarity</label><label
             ><input type="checkbox" bind:checked={taskForm.revisit} /> Revisit processed photos</label
           >
         </div>

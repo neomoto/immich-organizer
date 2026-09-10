@@ -167,6 +167,13 @@ export class OrganizerController {
     return this.service.forward(auth.user.id, `/tasks/${id}/retry`, 'POST', {});
   }
 
+  @Post('tasks/:id/stop')
+  @Authenticated()
+  stopTask(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto) {
+    this.service.session(auth);
+    return this.service.forward(auth.user.id, `/tasks/${id}/stop`, 'POST', {});
+  }
+
   @Get('admin/provider')
   @Authenticated({ admin: true })
   adminProvider(@Auth() auth: AuthDto) {
