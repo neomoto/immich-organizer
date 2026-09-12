@@ -50,7 +50,7 @@
     }
 
     try {
-      await memoryManager.ready();
+      await memoryManager.refresh();
     } catch {
       if (mounted) {
         memoryError = 'Memories are unavailable right now.';
@@ -113,7 +113,7 @@
     <div class="family-highlights__row">
       {#each memories as memory (memory.id)}
         {@const asset = memory.assets[0]}
-        <a class="family-highlight-card" href={Route.memories({ id: asset.id })} data-highlight-kind="memory">
+        <a class="family-highlight-card" href={Route.viewMemory({ id: memory.id, assetId: asset.id })} data-highlight-kind="memory">
           <img
             src={thumbnailUrl(asset.id, asset.thumbhash)}
             alt={$getAltText(toTimelineAsset(asset))}

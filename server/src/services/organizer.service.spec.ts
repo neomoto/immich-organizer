@@ -140,7 +140,7 @@ describe(OrganizerService.name, () => {
     expect(first.results).toHaveLength(100);
     expect(first.nextCursor).toBeTruthy();
     await expect(
-      sut.search(authStub.user2, {
+      sut.search({ ...authStub.user1, user: { ...authStub.user1.user, id: '00000000-0000-4000-8000-0000000000ff' } }, {
         query: 'beach',
         limit: 100,
         searchId: first.searchId,

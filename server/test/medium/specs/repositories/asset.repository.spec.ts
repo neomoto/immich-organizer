@@ -506,6 +506,8 @@ describe(AssetRepository.name, () => {
     it('should return an empty array when given an empty input', async () => {
       const { sut } = setup();
       await expect(sut.createAll([])).resolves.toStrictEqual([]);
+    });
+  });
   describe('withMetadataLock', () => {
     it('serializes callbacks across database connections for one asset', async () => {
       const { ctx, sut } = setup();

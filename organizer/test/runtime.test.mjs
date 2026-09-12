@@ -214,6 +214,11 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
       success(await api('/organizer/connect', {}));
       assert.ok((await api('/organizer/assets/' + id)).status >= 400);
       token = ownerToken;
+      // v3.2 hides locked assets behind an elevated session; set a PIN and
+      // unlock so the owner can lock the asset, while the Organizer's own
+      // credential must still be refused.
+      success(await api('/auth/pin-code', { pinCode: '424242' }));
+      success(await api('/auth/session/unlock', { pinCode: '424242' }));
       success(await api('/assets/' + id, { visibility: 'locked' }, 'PUT'));
       assert.ok((await api('/organizer/assets/' + id)).status >= 400);
       const trashId = await upload('trash-' + suffix + '.png');

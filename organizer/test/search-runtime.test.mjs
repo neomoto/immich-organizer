@@ -117,6 +117,9 @@ test('real Immich search permissions, complete pagination, and optional worker',
     success(await api(owner.token, '/assets/' + hidden, { visibility: 'hidden' }, 'PUT'));
     excluded.push(hidden);
     const locked = await upload(owner, 'beach-locked.png', 301);
+    // v3.2 requires an elevated session to read back a locked asset.
+    success(await api(owner.token, '/auth/pin-code', { pinCode: '424242' }));
+    success(await api(owner.token, '/auth/session/unlock', { pinCode: '424242' }));
     success(await api(owner.token, '/assets/' + locked, { visibility: 'locked' }, 'PUT'));
     excluded.push(locked);
     const trashed = await upload(owner, 'beach-trash.png', 302);
