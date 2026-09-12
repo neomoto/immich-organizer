@@ -5,12 +5,12 @@ import { organizer } from '$lib/components/organizer/api';
 import { assetFactory } from '@test-data/factories/asset-factory';
 import FamilyHighlights from './FamilyHighlights.svelte';
 
-const { memoryReady, memories } = vi.hoisted(() => ({ memoryReady: vi.fn(), memories: [] as unknown[] }));
+const { memoryRefresh, memories } = vi.hoisted(() => ({ memoryRefresh: vi.fn(), memories: [] as unknown[] }));
 
 vi.mock('$lib/managers/memory-manager.svelte', () => ({
   memoryManager: {
     memories,
-    ready: memoryReady,
+    refresh: memoryRefresh,
   },
 }));
 
@@ -22,7 +22,7 @@ vi.mock('$lib/components/organizer/api', async (original) => ({
 describe('FamilyHighlights', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    memoryReady.mockResolvedValue(undefined);
+    memoryRefresh.mockResolvedValue(undefined);
     memories.length = 0;
   });
 
@@ -32,11 +32,11 @@ describe('FamilyHighlights', () => {
 
     expect(await view.findByText('No saved memories or event highlights are ready yet.')).toBeInTheDocument();
     expect(view.getByText('Event highlights are unavailable while Organize is disconnected.')).toBeInTheDocument();
-    expect(memoryReady).not.toHaveBeenCalled();
+    expect(memoryRefresh).not.toHaveBeenCalled();
   });
 
   it('renders cached event highlights while native memories are still loading', async () => {
-    memoryReady.mockReturnValue(new Promise(() => {}));
+    memoryRefresh.mockReturnValue(new Promise(() => {}));
     vi.mocked(organizer)
       .mockResolvedValueOnce({ connected: true } as never)
       .mockResolvedValueOnce([
@@ -70,7 +70,7 @@ describe('FamilyHighlights', () => {
     const card = await view
       .findByTestId('family-highlights')
       .then((root) => root.querySelector('[data-highlight-kind="memory"]'));
-    expect(card).toHaveAttribute('href', '/memory?id=native-memory-asset');
+    expect(card).toHaveAttribute('href', '/memories/memory-one?assetId=native-memory-asset');
     expect(card?.querySelector('img')).toHaveAttribute('src', expect.stringContaining('native-memory-asset'));
   });
 });

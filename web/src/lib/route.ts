@@ -113,9 +113,6 @@ export const Route = {
     return `/search` + asQueryString({ query });
   },
 
-  // family organizer
-  organize: (params?: { tab?: string }) => '/organize' + asQueryString(params),
-
   // sharing
   sharing: () => '/sharing',
 

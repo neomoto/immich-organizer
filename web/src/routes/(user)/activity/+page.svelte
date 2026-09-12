@@ -82,7 +82,7 @@
         <p class="family-page-kicker">Organizer is paused</p>
         <h3>Connect Organize to see activity</h3>
         <p>Photos and the native library remain available while Organizer is disconnected.</p>
-        <a href={Route.organize()}>Open Organizer settings</a>
+        <a href={`${Route.keeper()}?section=settings`}>Open Organizer settings</a>
       </section>
     {:else}
       <section class="family-activity-summary" aria-label="Activity summary">
@@ -110,7 +110,7 @@
               <p class="family-page-kicker">Progress</p>
               <h3 id="family-runs-heading">Recent runs</h3>
             </div>
-            <a href={Route.organize()}>Open tools</a>
+            <a href={Route.keeper()}>Open tools</a>
           </div>
           <div class="family-activity-list">
             {#each status.runs ?? [] as run (run.id)}
@@ -170,7 +170,7 @@
             <p class="family-page-kicker">Review trail</p>
             <h3 id="family-history-heading">Recent changes</h3>
           </div>
-          <a href={`${Route.organize()}?tab=History`}>History tools</a>
+          <a href={Route.keeper()}>History tools</a>
         </div>
         <div class="family-activity-list family-activity-list--changes">
           {#each history.slice(0, 12) as change (change.id)}
