@@ -81,10 +81,12 @@ function taskResult(row) {
 }
 
 // Evidence is stored in the model's native {text,url} shape and projected to
-// the review card's {summary,sourceUrl} contract on serialization.
+// the review card's {summary,sourceUrl} contract on serialization. The id is
+// preserved: analysis evidence ids are unique (policy enforces it) and the
+// review card's keyed each aborts the whole render on duplicate keys.
 function evidenceItem(item) {
   if (!object(item)) return item;
-  return { summary: item.text ?? item.summary ?? null, sourceUrl: item.url ?? item.sourceUrl ?? null };
+  return { id: item.id ?? null, summary: item.text ?? item.summary ?? null, sourceUrl: item.url ?? item.sourceUrl ?? null };
 }
 
 function suggestionResult(row) {

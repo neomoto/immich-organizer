@@ -995,7 +995,7 @@
                 </div>
               </dl>
               <ul>
-                {#each suggestion.evidence.slice(0, 3) as evidence (evidence.id)}<li>
+                {#each suggestion.evidence.slice(0, 3) as evidence, index (evidence.id ?? index)}<li>
                     {evidence.summary}
                   </li>{/each}
               </ul>

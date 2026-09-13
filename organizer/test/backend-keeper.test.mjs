@@ -196,16 +196,19 @@ test("suggestion evidence is projected to the review card contract", () => {
     asset_revision: 2,
     evidence_revision: "abc",
     evidence: [
-      { text: "Beach at sunset", url: "https://example.test/a" },
-      { summary: "Already projected", sourceUrl: "https://example.test/b" },
+      { id: "ev-1", text: "Beach at sunset", url: "https://example.test/a" },
+      { id: "ev-2", summary: "Already projected", sourceUrl: "https://example.test/b" },
     ],
     created_at: new Date(),
     updated_at: new Date(),
   });
   assert.deepEqual(projected.evidence, [
-    { summary: "Beach at sunset", sourceUrl: "https://example.test/a" },
-    { summary: "Already projected", sourceUrl: "https://example.test/b" },
+    { id: "ev-1", summary: "Beach at sunset", sourceUrl: "https://example.test/a" },
+    { id: "ev-2", summary: "Already projected", sourceUrl: "https://example.test/b" },
   ]);
+  // Ids must survive the projection: the review card's keyed each aborts the
+  // whole tab render when every item shares a missing id.
+  assert.equal(new Set(projected.evidence.map((item) => item.id)).size, projected.evidence.length);
   assert.equal(projected.assetRevision, "2");
 });
 
