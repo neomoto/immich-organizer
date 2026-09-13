@@ -43,7 +43,6 @@ const copyContext = (context: KeeperContext = {}): KeeperContext => ({
 });
 
 class FamilyKeeperStore {
-  isOpen = $state(false);
   activeSessionId = $state('');
   draft = $state('');
   context = $state<KeeperContext>({});
@@ -60,7 +59,6 @@ class FamilyKeeperStore {
         this.context = {};
         this.contextDelivery = 'unknown';
         this.#ownerId = undefined;
-        this.isOpen = false;
         this.ownerRevision += 1;
       },
     });
@@ -71,21 +69,6 @@ class FamilyKeeperStore {
 
   get hasContext() {
     return Object.keys(this.context).length > 0;
-  }
-
-  open(context?: KeeperContext) {
-    if (context) {
-      this.updateContext(context);
-    }
-    this.isOpen = true;
-  }
-
-  close() {
-    this.isOpen = false;
-  }
-
-  toggle() {
-    this.isOpen = !this.isOpen;
   }
 
   setActiveSession(sessionId: string) {
@@ -109,9 +92,6 @@ class FamilyKeeperStore {
     this.context = {};
     this.contextDelivery = 'unknown';
     this.ownerRevision += 1;
-    if (ownerChanged) {
-      this.isOpen = false;
-    }
   }
 
   updateContext(patch: KeeperContext) {

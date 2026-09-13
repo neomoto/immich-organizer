@@ -1,6 +1,5 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import GlobalKeeperPanel from '$lib/components/family/GlobalKeeperPanel.svelte';
   import { familyKeeperStore } from '$lib/stores/family-keeper.svelte';
   import UploadCover from './DragAndDropUploadOverlay.svelte';
   import { assetViewerManager } from '$lib/managers/asset-viewer-manager.svelte';
@@ -48,7 +47,6 @@
   {@render children?.()}
 </div>
 <UploadCover />
-<GlobalKeeperPanel />
 
 <style>
   :root {

@@ -3,7 +3,6 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import ActionMenuItem from '$lib/components/ActionMenuItem.svelte';
-  import GlobalKeeperAction from '$lib/components/family/GlobalKeeperAction.svelte';
   import { organizerSearch, type SearchFilters, type SearchResponse } from '$lib/components/organizer/api';
   import ButtonContextMenu from '$lib/components/shared-components/context-menu/ButtonContextMenu.svelte';
   import ControlAppBar from '$lib/components/shared-components/ControlAppBar.svelte';
@@ -710,9 +709,6 @@
     {:else}
       <div class="fixed inset-s-0 top-0 z-2 w-full" data-family-search-controls>
         <ControlAppBar onClose={() => goto(previousRoute)} backIcon={mdiArrowLeft}>
-          {#snippet trailing()}
-            <GlobalKeeperAction />
-          {/snippet}
           <div
             class="mx-auto w-full max-w-2xl pe-2"
             aria-disabled={loadingMore}
