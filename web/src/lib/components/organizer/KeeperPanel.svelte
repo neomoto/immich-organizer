@@ -115,8 +115,6 @@
   let suggestPlaces = $state(true);
   let suggestDescriptions = $state(true);
   let suggestCleanup = $state(true);
-  let permittedFrom = $state('00:00');
-  let permittedTo = $state('23:59');
   let taskForm = $state({
     operation: 'analyze_photos' as KeeperOperation,
     scope: 'entire_library' as KeeperScope['kind'],
@@ -578,8 +576,6 @@
     suggestPlaces = next.suggestPlaces !== false;
     suggestDescriptions = next.suggestDescriptions !== false;
     suggestCleanup = next.suggestCleanup !== false;
-    if (typeof next.permittedFrom === 'string') permittedFrom = next.permittedFrom;
-    if (typeof next.permittedTo === 'string') permittedTo = next.permittedTo;
   }
 
   async function updateSettings(patch: Record<string, unknown>, message: string) {
@@ -723,7 +719,7 @@
               <h4>{labelForOperation(task.operation)}</h4>
               <p>
                 {task.status === 'waiting'
-                  ? task.waitReason || 'Waiting for a permitted processing window or quota.'
+                  ? task.waitReason || 'Waiting for analysis capacity or quota.'
                   : task.error || 'Some photos need another attempt.'}
               </p>
               <div class="keeper-card__actions">
@@ -1119,29 +1115,6 @@
                 { suggestCleanup: event.currentTarget.checked },
                 'Cleanup suggestion preference saved.',
               )}
-          /></label
-        >
-      </div>
-      <div class="keeper-settings-window">
-        <div>
-          <h4>Processing hours</h4>
-          <p class="keeper-muted">
-            Pause incoming work outside this window. Explicit tasks keep their own timing choice.
-          </p>
-        </div>
-        <label
-          >From <input
-            type="time"
-            bind:value={permittedFrom}
-            onchange={(event) =>
-              void updateSettings({ permittedFrom: event.currentTarget.value }, 'Processing window saved.')}
-          /></label
-        ><label
-          >To <input
-            type="time"
-            bind:value={permittedTo}
-            onchange={(event) =>
-              void updateSettings({ permittedTo: event.currentTarget.value }, 'Processing window saved.')}
           /></label
         >
       </div>
@@ -1596,32 +1569,6 @@
     border-radius: 0.65rem;
     padding: 0.8rem;
     font-size: 0.82rem;
-  }
-  .keeper-settings-window {
-    display: flex;
-    align-items: end;
-    flex-wrap: wrap;
-    gap: 1rem;
-    margin-top: 1rem;
-    border-top: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
-    padding-top: 1rem;
-  }
-  .keeper-settings-window > div {
-    flex: 1 1 18rem;
-  }
-  .keeper-settings-window h4 {
-    margin: 0 0 0.3rem;
-  }
-  .keeper-settings-window label {
-    display: grid;
-    gap: 0.3rem;
-    font-size: 0.75rem;
-  }
-  .keeper-settings-window input {
-    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 20%, transparent));
-    border-radius: 0.4rem;
-    background: transparent;
-    padding: 0.4rem;
   }
   .keeper-settings-note {
     margin-top: 1rem;
