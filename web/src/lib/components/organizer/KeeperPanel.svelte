@@ -1075,7 +1075,6 @@
               );
             }}
           /></label
-        >
         ><label
           ><span>Create private event groups</span><input
             type="checkbox"
