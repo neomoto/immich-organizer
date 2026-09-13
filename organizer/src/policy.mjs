@@ -15,6 +15,7 @@ export const DEFAULTS = Object.freeze({
   suggestPlaces: true,
   suggestDescriptions: true,
   suggestCleanup: false,
+  privateEvents: false,
   dailyLimit: 5000,
   language: "English",
 });

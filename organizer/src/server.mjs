@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual, randomUUID } from "node:crypto";
 import { connect, secretBox, claimRun, completeRun, scheduleCatchup, reconcileHiddenAssets } from "./store.mjs";
-import { DEFAULTS, unchanged, validDay } from "./policy.mjs";
+import { DEFAULTS, validDay } from "./policy.mjs";
 import { Engine } from "./engine.mjs";
 import { loadConfig } from "./config.mjs";
 import { createProvider } from "./keeper/provider.mjs";
@@ -24,18 +24,22 @@ import {
 import { getSchedule, KeeperScheduler, setSchedule } from "./keeper/scheduler.mjs";
 import {
   activity as familyActivity,
+  applyPrivateEventGroups,
+  autoAcceptFillSuggestions,
   changeTask,
+  completeUndo,
   createTask,
   getSuggestion,
   getTask,
   getTaskAssets,
-  autoAcceptFillSuggestions,
   listSuggestions,
   loadProviderSettings,
   mutateSuggestion,
-  providerStatus,
+  prepareUndo,
   processTask,
+  providerStatus,
   resetProviderSettings,
+  syncCleanupSuggestions,
   writeProviderSettings,
 } from "./family.mjs";
 import { PROVIDER_MODES } from "./contracts.mjs";
@@ -379,7 +383,9 @@ async function handle(req) {
         return [200, result];
       }
       if (path === '/suggestions' && req.method === 'GET') {
+        await syncCleanupSuggestions(sql, engine, o);
         await autoAcceptFillSuggestions(sql, engine, o);
+        await applyPrivateEventGroups(sql, engine, o);
         return [200, await listSuggestions(sql, o, {
           cursor: url.searchParams.get('cursor') || '0',
           limit: url.searchParams.get('limit') || 50,
@@ -645,32 +651,16 @@ async function handle(req) {
   }
   const changeId = path.split("/")[2];
   if (path.startsWith("/undo/") && uuid(changeId)) {
-    const [c] =
-      await sql`SELECT * FROM changes WHERE owner=${owner} AND id=${changeId}`;
-    if (!c) return [404, { error: "Change not found" }];
-    if (req.method === "POST" && path.endsWith('/complete')) {
-      if(!['undoing','undone'].includes(c.status))return [409,{error:'Undo has not been prepared'}];
-      if (c.kind === 'metadata' && !unchanged(await engine.asset(o,c.asset), c.before_value)) return [409,{error:'Restored metadata changed before acknowledgment'}];
-      if (c.kind === 'tag' && (await engine.asset(o,c.asset)).tags?.some(tag=>tag.id===c.before_value.tagId)) return [409,{error:'Tag membership changed before acknowledgment'}];
-      if (c.kind === 'album' && await engine.albumContains(o, c.before_value.albumId, c.asset)) return [409,{error:'Album membership changed before acknowledgment'}];
-      await sql`UPDATE changes SET status='undone',updated_at=now() WHERE owner=${owner} AND id=${changeId}`;
-      await sql`UPDATE assets SET locks=locks || '{"suppressed":true}'::jsonb WHERE owner=${owner} AND id=${c.asset}`;
+    if (req.method === "POST" && path.endsWith("/complete")) {
+      const completed = await completeUndo(sql, engine, o, changeId);
+      if (!completed) return [404, { error: "Change not found" }];
+      if (completed.conflict) return [409, { error: completed.conflict }];
       return [200, { undone: true }];
     }
-    return sql.begin(async tx=>{
-      // Match the engine's apply lock before checking live state. A queued
-      // native write must settle before undo decides what it is restoring.
-      await tx`SELECT id FROM assets WHERE owner=${owner} AND id=${c.asset} FOR UPDATE`;
-      const [current]=await tx`SELECT * FROM changes WHERE owner=${owner} AND id=${changeId} FOR UPDATE`;
-      if (current.status === 'undone') return [200,current];
-      const a = await engine.asset(o, current.asset);
-      if (!['applied','undoing'].includes(current.status) ||
-        (current.kind === 'metadata' && !unchanged(a,current.after_value) && !(current.status==='undoing'&&unchanged(a,current.before_value))))
-        return [409,{error:'A newer edit prevents undo'}];
-      await tx`UPDATE changes SET status='undoing',updated_at=now() WHERE owner=${owner} AND id=${changeId} AND status IN ('applied','undoing')`;
-      await tx`UPDATE assets SET locks=locks || '{"suppressed":true}'::jsonb,revision=revision+1,lease_token=NULL WHERE owner=${owner} AND id=${c.asset}`;
-      return [200,current];
-    });
+    const prepared = await prepareUndo(sql, engine, o, changeId);
+    if (!prepared) return [404, { error: "Change not found" }];
+    if (prepared.conflict) return [409, { error: prepared.conflict }];
+    return [200, prepared.change];
   }
   return [404, { error: "Not found" }];
 }

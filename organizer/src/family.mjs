@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { unchanged } from "./policy.mjs";
+import { eventKey, unchanged } from "./policy.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OPERATIONS = new Set(["analyze_photos", "check_dates_places", "reprocess_findings"]);
@@ -8,23 +8,25 @@ const COMING_SOON_OPERATIONS = new Set(["group_events", "find_duplicates", "clea
 
 /** Task options can narrow which suggestion kinds a task emits. Absent
  * options keep the full set for older callers; `check_dates_places` always
- * narrows to date and location corrections. */
-const OPTION_KINDS = { dates: "date", places: "location", descriptions: "description" };
+ * narrows to date and location corrections. The descriptions switch owns
+ * both halves of "Suggest description and tag changes". */
+const OPTION_KINDS = { dates: ["date"], places: ["location"], descriptions: ["description", "tag"] };
 const taskKinds = (task) => {
   if (task.operation === "check_dates_places") return new Set(["date", "location"]);
   const options = task.options || {};
   const present = Object.keys(OPTION_KINDS).filter((key) => key in options);
   if (!present.length) return null;
-  return new Set(present.filter((key) => options[key] !== false).map((key) => OPTION_KINDS[key]));
+  return new Set(present.filter((key) => options[key] !== false).flatMap((key) => OPTION_KINDS[key]));
 };
 
 const TASK_STATUSES = new Set(["queued", "running", "waiting", "paused", "complete", "failed", "stopped"]);
 const SUGGESTION_KINDS = new Set(["description", "date", "location", "tag", "album", "cleanup", "share"]);
 const SUGGESTION_STATUSES = new Set(["pending", "accepted", "dismissed", "stale"]);
-// Only these kinds are generated and appliable; tag/album/share/cleanup are
-// suppressed until the operations that own them exist.
-const APPLIABLE_KINDS = new Set(["description", "date", "location"]);
-const DAY_MS = 24 * 60 * 60 * 1000;
+// Generated and appliable kinds. Tag proposals only add native memberships,
+// so they flow through the same suggestion pipeline as metadata fills;
+// album/share stay suppressed until the operations that own them exist, and
+// cleanup is generated separately from Immich's duplicate detection.
+const APPLIABLE_KINDS = new Set(["description", "date", "location", "tag"]);
 const PILOT_LIMIT_REASON = "Pilot limit reached; let existing photos finish or clear them first";
 
 class InvalidRequest extends Error {
@@ -457,7 +459,9 @@ export async function processTask(sql, engine) {
   } else {
     await syncSuggestions(sql, owner, null);
   }
+  await syncCleanupSuggestions(sql, engine, owner);
   await autoAcceptFillSuggestions(sql, engine, owner);
+  await applyPrivateEventGroups(sql, engine, owner);
   return true;
 }
 
@@ -484,13 +488,20 @@ async function scheduleNextOccurrence(sql, task) {
     VALUES(${randomUUID()},${task.owner},${task.operation},${sql.json(task.scope)},${sql.json(task.options)},${sql.json({ ...timing, mode: "repeat_schedule", at: at.toISOString() })},'waiting',${at})`;
 }
 
-function suggestionId(owner, asset, revision, kind) {
-  const digest = createHash("sha256").update(`${owner}:${asset}:${revision}:${kind}`).digest("hex");
-  // Deterministic but v4-shaped: the Immich bridge's route validation pipe
-  // rejects non-v4 UUID params, so accept/dismiss would 400 for every suggestion.
+// Deterministic but v4-shaped ids: the Immich bridge's route validation pipe
+// rejects non-v4 UUID params, so accept/dismiss would 400 for every suggestion.
+const v4SuggestionId = (digest) => {
   const variant = [8, 9, 10, 11][parseInt(digest[16], 16) & 3].toString(16);
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
-}
+};
+const suggestionId = (owner, asset, revision, kind) =>
+  v4SuggestionId(createHash("sha256").update(`${owner}:${asset}:${revision}:${kind}`).digest("hex"));
+// Cleanup suggestions are keyed by duplicate group, not by the cached anchor
+// asset's revision, so a dismissal survives re-analysis of the group members.
+const cleanupSuggestionId = (owner, duplicateId) =>
+  v4SuggestionId(createHash("sha256").update(`${owner}:${duplicateId}:cleanup`).digest("hex"));
+
+const tagNames = (tags) => (Array.isArray(tags) ? tags.map((tag) => tag?.value).filter(Boolean) : []);
 
 export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIABLE_KINDS) {
   const rows = assetId
@@ -501,30 +512,36 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
     const patch = json(proposal.patch, {});
     const exif = json(row.snapshot?.exifInfo, {});
     const before = Object.fromEntries(Object.keys(patch).map((key) => [key, exif[key] ?? null]));
-    // Only appliable kinds are generated; a proposal without one of these
-    // patches (tags-only, album, share, cleanup) is never suggested.
+    // A proposal contributes its metadata patch kind and, independently, any
+    // native tags it carries; a tags-only proposal is a tag suggestion.
     const kind = Object.hasOwn(patch, "description") ? "description" : Object.hasOwn(patch, "dateTimeOriginal") ? "date" : Object.hasOwn(patch, "latitude") || Object.hasOwn(patch, "longitude") ? "location" : null;
-    if (!kind || !kinds.has(kind)) continue;
+    const tags = Array.isArray(proposal.tags) ? proposal.tags.filter((tag) => typeof tag === "string" && tag.trim()) : [];
+    const candidates = [];
+    if (kind && kinds.has(kind)) candidates.push({ kind, before, after: patch, locks: Object.keys(row.locks || {}).filter((key) => row.locks[key]) });
+    if (tags.length && kinds.has("tag")) candidates.push({ kind: "tag", before: { tags: tagNames(row.snapshot?.tags) }, after: { tags }, locks: [] });
+    if (!candidates.length) continue;
     const evidence = json(row.result?.evidence, []);
     const evidenceRevision = createHash("sha256").update(JSON.stringify({ result: row.result, proposal })).digest("hex");
-    const existing = await sql`SELECT id FROM organizer_suggestions WHERE owner=${owner.id} AND asset=${row.id} AND kind=${kind} AND evidence_revision=${evidenceRevision}`;
-    if (!existing.length) {
-      await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
-        VALUES(${suggestionId(owner.id,row.id,row.revision,kind)},${owner.id},${row.id},${kind},'pending',${row.revision},${evidenceRevision},${sql.json(before)},${sql.json(patch)},${sql.json(Object.keys(row.locks || {}).filter((key) => row.locks[key]))},${sql.json(Array.isArray(evidence) ? evidence : [])})
-        ON CONFLICT(id) DO UPDATE SET
-          asset_revision=excluded.asset_revision,
-          evidence_revision=excluded.evidence_revision,
-          before_value=excluded.before_value,
-          after_value=excluded.after_value,
-          locked_fields=excluded.locked_fields,
-          evidence=excluded.evidence,
-          status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
-          updated_at=now()`;
-      // Fresh evidence supersedes older pending suggestions of the same kind;
-      // dismissed rows resurface only through the upsert above when their
-      // evidence actually changes.
-      await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
-        WHERE owner=${owner.id} AND asset=${row.id} AND kind=${kind} AND status='pending' AND evidence_revision<>${evidenceRevision}`;
+    for (const candidate of candidates) {
+      const existing = await sql`SELECT id FROM organizer_suggestions WHERE owner=${owner.id} AND asset=${row.id} AND kind=${candidate.kind} AND evidence_revision=${evidenceRevision}`;
+      if (!existing.length) {
+        await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
+          VALUES(${suggestionId(owner.id,row.id,row.revision,candidate.kind)},${owner.id},${row.id},${candidate.kind},'pending',${row.revision},${evidenceRevision},${sql.json(candidate.before)},${sql.json(candidate.after)},${sql.json(candidate.locks)},${sql.json(Array.isArray(evidence) ? evidence : [])})
+          ON CONFLICT(id) DO UPDATE SET
+            asset_revision=excluded.asset_revision,
+            evidence_revision=excluded.evidence_revision,
+            before_value=excluded.before_value,
+            after_value=excluded.after_value,
+            locked_fields=excluded.locked_fields,
+            evidence=excluded.evidence,
+            status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
+            updated_at=now()`;
+        // Fresh evidence supersedes older pending suggestions of the same kind;
+        // dismissed rows resurface only through the upsert above when their
+        // evidence actually changes.
+        await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
+          WHERE owner=${owner.id} AND asset=${row.id} AND kind=${candidate.kind} AND status='pending' AND evidence_revision<>${evidenceRevision}`;
+      }
     }
   }
 }
@@ -545,7 +562,14 @@ export async function autoAcceptFillSuggestions(sql, engine, owner) {
   if (owner.settings?.enabled === false || owner.settings?.automatic !== true) return;
   const rows = await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner.id} AND status='pending'`;
   for (const row of rows) {
-    if (!fillsOnlyEmptyFields(json(row.before_value, {}), json(row.after_value, {}))) continue;
+    // Only review-safe kinds self-apply; destructive cleanup and kinds
+    // without an owner never join the automatic path.
+    if (!APPLIABLE_KINDS.has(row.kind)) continue;
+    if (row.kind === "tag") {
+      // Tag suggestions only add memberships, never overwrite data; the
+      // same suggestDescriptions switch that generates them gates the add.
+      if (owner.settings?.suggestDescriptions === false) continue;
+    } else if (!fillsOnlyEmptyFields(json(row.before_value, {}), json(row.after_value, {}))) continue;
     try {
       await mutateSuggestion(sql, engine, owner, row.id, {
         expectedRevision: String(row.asset_revision),
@@ -554,6 +578,104 @@ export async function autoAcceptFillSuggestions(sql, engine, owner) {
     } catch {
       // Operational failures (native unreachable) leave the suggestion
       // pending; the next sync retries.
+    }
+  }
+}
+
+/** Review-only cleanup suggestions come from Immich's native duplicate
+ * detection, never from model output. The deterministic id is keyed by
+ * duplicate group, so a dismissal stays dismissed while the membership is
+ * unchanged; a membership change recomputes the evidence and resurfaces the
+ * group through the upsert. Groups without a cached asset row are skipped:
+ * the review list only shows suggestions the Organizer knows. */
+export async function syncCleanupSuggestions(sql, engine, owner) {
+  if (owner.settings?.suggestCleanup !== true || owner.settings?.enabled === false) return;
+  let groups;
+  try {
+    groups = await engine.api(owner, "/duplicates");
+  } catch {
+    return; // Native unreachable; the next pass retries.
+  }
+  if (!Array.isArray(groups)) return;
+  const live = [];
+  for (const group of groups) {
+    const assets = (Array.isArray(group?.assets) ? group.assets : [])
+      .filter((asset) => asset?.id && asset.ownerId === owner.id && !asset.isTrashed && !asset.deletedAt);
+    if (assets.length < 2 || typeof group.duplicateId !== "string") continue;
+    live.push(group.duplicateId);
+    const suggested = Array.isArray(group.suggestedKeepAssetIds) ? group.suggestedKeepAssetIds : [];
+    const keep = assets.find((asset) => suggested.includes(asset.id)) ||
+      assets.reduce((best, asset) => (
+        Number(asset.exifInfo?.fileSizeInByte ?? 0) > Number(best.exifInfo?.fileSizeInByte ?? 0) ? asset : best
+      ), assets[0]);
+    const membership = {
+      duplicateId: group.duplicateId,
+      keepAssetId: keep.id,
+      trashAssetIds: assets.filter((asset) => asset.id !== keep.id).map((asset) => asset.id).sort(),
+    };
+    const known = await sql`SELECT id,revision FROM assets WHERE owner=${owner.id} AND id=ANY(${membership.trashAssetIds.concat([membership.keepAssetId])})`;
+    if (!known.length) continue;
+    // Prefer the kept asset as the review anchor when the Organizer knows it.
+    const anchor = known.find((row) => row.id === membership.keepAssetId) || known[0];
+    const evidenceRevision = createHash("sha256").update(JSON.stringify(membership)).digest("hex");
+    const id = cleanupSuggestionId(owner.id, group.duplicateId);
+    const existing = await sql`SELECT id FROM organizer_suggestions WHERE owner=${owner.id} AND id=${id} AND evidence_revision=${evidenceRevision}`;
+    if (existing.length) continue;
+    const keepName = keep.originalFileName || membership.keepAssetId;
+    const evidence = [{
+      id: group.duplicateId,
+      text: `Immich grouped ${assets.length} duplicate photos; keeping ${keepName} and trashing the rest`,
+      url: null,
+    }];
+    await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
+      VALUES(${id},${owner.id},${anchor.id},'cleanup','pending',${anchor.revision},${evidenceRevision},${sql.json({})},${sql.json(membership)},'[]',${sql.json(evidence)})
+      ON CONFLICT(id) DO UPDATE SET
+        asset=excluded.asset,
+        asset_revision=excluded.asset_revision,
+        evidence_revision=excluded.evidence_revision,
+        before_value=excluded.before_value,
+        after_value=excluded.after_value,
+        locked_fields=excluded.locked_fields,
+        evidence=excluded.evidence,
+        status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
+        updated_at=now()`;
+  }
+  // Groups Immich no longer reports are resolved; their pending suggestions
+  // must not keep asking for a destructive review.
+  if (live.length) {
+    await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
+      WHERE owner=${owner.id} AND kind='cleanup' AND status='pending' AND after_value->>'duplicateId' <> ALL(${live})`;
+  } else {
+    await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
+      WHERE owner=${owner.id} AND kind='cleanup' AND status='pending'`;
+  }
+}
+
+/** Private event grouping turns on with the owner's explicit opt-in and
+ * reuses the engine's canonical grouping: find-or-create the events row and
+ * native album, add membership once, journal an undoable 'album' change
+ * write-ahead. Assets already grouped are skipped without native calls; an
+ * interrupted grouping (a pending 'album' change) retries through the same
+ * idempotent path. Suppressed assets stay out: an undone membership is not
+ * silently re-added. */
+export async function applyPrivateEventGroups(sql, engine, owner) {
+  if (owner.settings?.privateEvents !== true || owner.settings?.enabled === false) return;
+  const rows = await sql`SELECT * FROM assets WHERE owner=${owner.id} AND status='analyzed' AND result IS NOT NULL AND result->>'event' IS NOT NULL
+    AND NOT coalesce((locks->>'suppressed')::boolean,false) ORDER BY updated_at DESC LIMIT 200`;
+  if (!rows.length) return;
+  const events = await sql`SELECT id,data FROM events WHERE owner=${owner.id}`;
+  const grouped = new Map(events.map((event) => [event.id, new Set(Array.isArray(event.data?.assetIds) ? event.data.assetIds : [])]));
+  const interrupted = new Set((await sql`SELECT DISTINCT asset FROM changes WHERE owner=${owner.id} AND kind='album' AND status='pending'`).map((row) => row.asset));
+  for (const row of rows) {
+    const key = eventKey(owner.id, json(row.result, {}), row.provenance);
+    if (!key) continue;
+    if (grouped.get(key)?.has(row.id) && !interrupted.has(row.id)) continue;
+    try {
+      const asset = await engine.asset(owner, row.id);
+      await engine.groupEvent(owner, asset, row, json(row.result, {}), (...args) => engine.api(...args));
+    } catch {
+      // Revoked, hidden, or unreachable assets are skipped; the pass is
+      // idempotent and the next run retries.
     }
   }
 }
@@ -597,6 +719,12 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
   const expectedEvidenceRevision = String(body.expectedEvidenceRevision || "");
   if (!expectedRevision || !expectedEvidenceRevision) throw new InvalidRequest("Invalid suggestion mutation");
   const conflict = (code, row, extra = {}) => ({ conflict: true, code, ...extra, suggestion: suggestionResult(row) });
+  const nativeConflict = (error, row) => {
+    const message = String(error?.message || error);
+    if (/HTTP 409/u.test(message)) return conflict("value_changed", row);
+    if (/HTTP (401|403|404)/u.test(message)) return conflict("access_revoked", row);
+    throw error;
+  };
   // Phase one locks the suggestion and the cached asset, rechecks freshness
   // against the CURRENT asset state, reconciles interrupted changes, and
   // commits a pending journal row before any native write.
@@ -613,26 +741,70 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
     }
     if (action !== "accept") throw new InvalidRequest("Invalid suggestion action");
     if (["share", "cleanup"].includes(row.kind) && body.reviewed !== true) return conflict("review_required", row);
-    // A combined patch (e.g. description + GPS) must respect every field it
-    // touches, not just the lock named by the suggestion kind.
-    const lockedFields = [...new Set(Object.keys(json(row.after_value, {})).map((key) => PATCH_LOCKS[key]).filter(Boolean))];
-    if (!lockedFields.length) return conflict("unsupported_kind", row);
-    const [assetRow] = await tx`SELECT * FROM assets WHERE owner=${owner.id} AND id=${row.asset} FOR UPDATE`;
-    if (!assetRow) return conflict("access_revoked", row);
-    // The suggestion must still describe the current revision of the asset,
-    // and its evidence must still hash to what the asset row holds.
-    if (String(assetRow.revision) !== String(row.asset_revision)) return conflict("stale_revision", row, { currentRevision: String(assetRow.revision) });
-    const evidenceRevision = createHash("sha256").update(JSON.stringify({ result: assetRow.result, proposal: assetRow.proposal })).digest("hex");
-    if (evidenceRevision !== row.evidence_revision) return conflict("evidence_changed", row);
-    if (lockedFields.some((name) => assetRow.locks?.[name])) return conflict("locked", row);
     const before = json(row.before_value, {});
     const after = json(row.after_value, {});
+    const [assetRow] = await tx`SELECT * FROM assets WHERE owner=${owner.id} AND id=${row.asset} FOR UPDATE`;
+    if (!assetRow) return conflict("access_revoked", row);
+    // The suggestion must still describe the current revision of the asset.
+    if (String(assetRow.revision) !== String(row.asset_revision)) return conflict("stale_revision", row, { currentRevision: String(assetRow.revision) });
+    if (row.kind === "cleanup") {
+      // The live duplicate group is the evidence: acceptance must still see
+      // exactly the membership the suggestion was generated from.
+      let groups = [];
+      try {
+        groups = await engine.api(owner, "/duplicates");
+      } catch (error) {
+        return nativeConflict(error, row);
+      }
+      const group = (Array.isArray(groups) ? groups : []).find((entry) => entry?.duplicateId === after.duplicateId);
+      const members = new Set((group?.assets || []).filter((asset) => asset?.id && asset.ownerId === owner.id && !asset.isTrashed && !asset.deletedAt).map((asset) => asset.id));
+      const trashIds = Array.isArray(after.trashAssetIds) ? [...after.trashAssetIds].sort() : [];
+      if (!group || !members.has(after.keepAssetId) || trashIds.length !== members.size - 1 || trashIds.some((candidate) => !members.has(candidate))) {
+        return conflict("evidence_changed", row);
+      }
+      // Write-ahead journal per duplicate: rows stranded pending by an
+      // interrupted acceptance are reused, already-trashed candidates are
+      // satisfied, and permanently removed ones are skipped.
+      const pending = await tx`SELECT id,asset FROM changes WHERE owner=${owner.id} AND kind='cleanup' AND status='pending' AND after_value->>'duplicateId'=${after.duplicateId}`;
+      const journal = new Map(pending.map((change) => [change.asset, change.id]));
+      for (const candidate of trashIds) {
+        if (journal.has(candidate)) continue;
+        let live = null;
+        try {
+          live = await engine.api(owner, `/assets/${candidate}`);
+        } catch (error) {
+          if (/HTTP 404/u.test(String(error?.message || error))) continue;
+          return nativeConflict(error, row);
+        }
+        if (live?.ownerId !== owner.id) return conflict("value_changed", row);
+        if (live?.isTrashed || live?.deletedAt) continue;
+        const changeId = randomUUID();
+        await tx`INSERT INTO changes(id,owner,asset,kind,before_value,after_value,status) VALUES(${changeId},${owner.id},${candidate},'cleanup',${tx.json({ duplicateId: after.duplicateId, keepAssetId: after.keepAssetId, isTrashed: false })},${tx.json({ duplicateId: after.duplicateId, keepAssetId: after.keepAssetId, isTrashed: true })},'pending')`;
+        journal.set(candidate, changeId);
+      }
+      return { row, cleanupApply: [...journal.values()] };
+    }
+    // Tag and metadata suggestions share the asset's stored evidence hash;
+    // tags carry no lockable field of their own.
+    const evidenceRevision = createHash("sha256").update(JSON.stringify({ result: assetRow.result, proposal: assetRow.proposal })).digest("hex");
+    if (evidenceRevision !== row.evidence_revision) return conflict("evidence_changed", row);
+    // A combined patch (e.g. description + GPS) must respect every field it
+    // touches, not just the lock named by the suggestion kind.
+    const lockedFields = [...new Set(Object.keys(after).map((key) => PATCH_LOCKS[key]).filter(Boolean))];
+    if (!lockedFields.length && row.kind !== "tag") return conflict("unsupported_kind", row);
+    if (lockedFields.some((name) => assetRow.locks?.[name])) return conflict("locked", row);
     try {
       // Write-ahead reconciliation: an interrupted change (worker died
       // between journal and native write, or the PUT landed but the journal
       // was never marked applied) must settle before the before-check.
-      const pending = await tx`SELECT * FROM changes WHERE owner=${owner.id} AND asset=${row.asset} AND status='pending' AND kind='metadata' ORDER BY created_at`;
+      const pending = await tx`SELECT * FROM changes WHERE owner=${owner.id} AND asset=${row.asset} AND status='pending' AND kind IN ('metadata','tag') ORDER BY created_at`;
       for (const change of pending) {
+        if (change.kind === "tag") {
+          // Membership PUTs are idempotent; replay beats state inspection.
+          await engine.api(owner, `/tags/${change.after_value.tagId}/assets`, { ids: [row.asset] }, "PUT");
+          await tx`UPDATE changes SET status='applied',updated_at=now() WHERE id=${change.id}`;
+          continue;
+        }
         const state = await engine.asset(owner, row.asset);
         if (unchanged(state, change.after_value)) {
           await tx`UPDATE changes SET status='applied',updated_at=now() WHERE id=${change.id}`;
@@ -643,6 +815,20 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
           return conflict("value_changed", row);
         }
       }
+      if (row.kind === "tag") {
+        // The native tag upsert resolves names to ids; only memberships the
+        // asset is still missing are journaled, write-ahead, for phase two.
+        const names = Array.isArray(after.tags) ? after.tags.filter((name) => typeof name === "string" && name.trim()) : [];
+        const tags = names.length ? await engine.api(owner, "/tags", { tags: names }, "PUT") : [];
+        const current = await engine.asset(owner, row.asset);
+        const missing = (Array.isArray(tags) ? tags : []).filter((tag) => tag?.id && !(current.tags || []).some((existing) => existing.id === tag.id));
+        if (!missing.length) return { row, tagApply: [] };
+        const tagChanges = missing.map((tag) => ({ changeId: randomUUID(), tagId: tag.id }));
+        for (const change of tagChanges) {
+          await tx`INSERT INTO changes(id,owner,asset,kind,before_value,after_value,status) VALUES(${change.changeId},${owner.id},${row.asset},'tag',${tx.json({ tagId: change.tagId, member: false })},${tx.json({ tagId: change.tagId, member: true })},'pending')`;
+        }
+        return { row, tagApply: tagChanges };
+      }
       const current = await engine.asset(owner, row.asset);
       if (!unchanged(current, before) && !unchanged(current, after)) return conflict("value_changed", row);
       if (Object.keys(after).length && !unchanged(current, after)) {
@@ -652,15 +838,22 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
       }
       return { row, apply: null };
     } catch (error) {
-      const message = String(error?.message || error);
-      if (/HTTP 409/u.test(message)) return conflict("value_changed", row);
-      if (/HTTP (401|403|404)/u.test(message)) return conflict("access_revoked", row);
-      throw error;
+      return nativeConflict(error, row);
     }
   });
   if (!plan) return null;
   if (plan.conflict) return plan;
   if (plan.suggestion) return plan;
+  // Map a definite phase-two native failure onto a conflict, dropping the
+  // one journal row that provably never landed.
+  const definiteFailure = async (error, changeId) => {
+    const message = String(error?.message || error);
+    if (!/HTTP (401|403|404|409)/u.test(message)) return null;
+    await sql`DELETE FROM changes WHERE id=${changeId} AND owner=${owner.id} AND status='pending'`;
+    return /HTTP 409/u.test(message)
+      ? conflict("value_changed", plan.row)
+      : conflict("access_revoked", plan.row);
+  };
   // Phase two performs the native write with the journal already durable; a
   // crash here leaves a pending row the next attempt reconciles.
   if (plan.apply) {
@@ -668,17 +861,37 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
     try {
       await engine.api(owner, `/organizer/metadata/${plan.row.asset}`, { before, after }, "PUT");
     } catch (error) {
-      const message = String(error?.message || error);
-      if (/HTTP (401|403|404)/u.test(message) || /HTTP 409/u.test(message)) {
-        // The change definitively did not land; drop our own journal row.
-        await sql`DELETE FROM changes WHERE id=${changeId} AND owner=${owner.id} AND status='pending'`;
-        return /HTTP 409/u.test(message)
-          ? conflict("value_changed", plan.row)
-          : conflict("access_revoked", plan.row);
-      }
+      const failed = await definiteFailure(error, changeId);
+      if (failed) return failed;
       throw error;
     }
     await sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${changeId} AND owner=${owner.id}`;
+  }
+  if (plan.tagApply) {
+    for (const change of plan.tagApply) {
+      try {
+        await engine.api(owner, `/tags/${change.tagId}/assets`, { ids: [plan.row.asset] }, "PUT");
+      } catch (error) {
+        const failed = await definiteFailure(error, change.changeId);
+        if (failed) return failed;
+        throw error;
+      }
+      await sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${change.changeId} AND owner=${owner.id}`;
+    }
+  }
+  if (plan.cleanupApply) {
+    for (const changeId of plan.cleanupApply) {
+      const [change] = await sql`SELECT asset FROM changes WHERE id=${changeId} AND owner=${owner.id}`;
+      try {
+        // No `force`: acceptance moves duplicates to trash, never deletes.
+        await engine.api(owner, "/assets", { ids: [change.asset] }, "DELETE");
+      } catch (error) {
+        const failed = await definiteFailure(error, changeId);
+        if (failed) return failed;
+        throw error;
+      }
+      await sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${changeId} AND owner=${owner.id}`;
+    }
   }
   const [resolved] = await sql`UPDATE organizer_suggestions SET status='accepted',updated_at=now() WHERE owner=${owner.id} AND id=${suggestionIdValue_} AND status='pending' RETURNING *`;
   if (!resolved) return conflict("already_resolved", await getSuggestionRow(sql, owner.id, suggestionIdValue_));
@@ -688,6 +901,83 @@ export async function mutateSuggestion(sql, engine, owner, suggestionIdValue, bo
 async function getSuggestionRow(sql, owner, suggestionIdValue) {
   const [row] = await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner} AND id=${suggestionIdValue}`;
   return row;
+}
+
+/** Native asset state without the eligible-cache refusal: cleanup undo is
+ * precisely about restoring trashed assets, so the raw fetch is the truth.
+ * A permanently deleted asset (HTTP 404) has nothing left to restore. */
+async function rawAsset(engine, owner, assetId) {
+  try {
+    return await engine.api(owner, `/assets/${assetId}`);
+  } catch (error) {
+    if (/HTTP 404/u.test(String(error?.message || error))) return null;
+    throw error;
+  }
+}
+
+const isTrashed = (asset) => Boolean(asset && (asset.isTrashed ?? asset.deletedAt));
+
+/** Undo phase one: mark the journal row undoing under the asset lock and
+ * suppress the cached asset, so neither analysis nor automatic grouping
+ * re-applies what the bridge is about to restore natively. The bridge then
+ * performs the kind-specific native restore and acknowledges with
+ * completeUndo. Returns { change }, { conflict }, or null when unknown. */
+export async function prepareUndo(sql, engine, owner, changeIdValue) {
+  const changeId = id(changeIdValue, "change");
+  const [change] = await sql`SELECT * FROM changes WHERE owner=${owner.id} AND id=${changeId}`;
+  if (!change) return null;
+  return sql.begin(async (tx) => {
+    // Match the engine's apply lock before checking live state. A queued
+    // native write must settle before undo decides what it is restoring.
+    await tx`SELECT id FROM assets WHERE owner=${owner.id} AND id=${change.asset} FOR UPDATE`;
+    const [current] = await tx`SELECT * FROM changes WHERE owner=${owner.id} AND id=${changeId} FOR UPDATE`;
+    if (current.status === "undone") return { change: current };
+    let asset;
+    try {
+      asset = current.kind === "cleanup" ? await rawAsset(engine, owner, current.asset) : await engine.asset(owner, current.asset);
+    } catch (error) {
+      if (/HTTP 404/u.test(String(error?.message || error))) return { conflict: "A newer edit prevents undo" };
+      throw error;
+    }
+    // Metadata blocks when a newer value replaced the applied one; cleanup
+    // blocks when the duplicate was restored (or permanently deleted)
+    // outside undo while the change still claims to be applied.
+    const blocked =
+      current.kind === "metadata"
+        ? !unchanged(asset, current.after_value) && !(current.status === "undoing" && unchanged(asset, current.before_value))
+        : current.kind === "cleanup"
+          ? !isTrashed(asset) && current.status !== "undoing"
+          : false;
+    if (!["applied", "undoing"].includes(current.status) || blocked) return { conflict: "A newer edit prevents undo" };
+    await tx`UPDATE changes SET status='undoing',updated_at=now() WHERE owner=${owner.id} AND id=${changeId} AND status IN ('applied','undoing')`;
+    await tx`UPDATE assets SET locks=locks || '{"suppressed":true}'::jsonb,revision=revision+1,lease_token=NULL WHERE owner=${owner.id} AND id=${current.asset}`;
+    return { change: current };
+  });
+}
+
+/** Undo phase two: after the bridge restored the native state, verify the
+ * before value actually holds before closing the journal row. */
+export async function completeUndo(sql, engine, owner, changeIdValue) {
+  const changeId = id(changeIdValue, "change");
+  const [change] = await sql`SELECT * FROM changes WHERE owner=${owner.id} AND id=${changeId}`;
+  if (!change) return null;
+  if (!["undoing", "undone"].includes(change.status)) return { conflict: "Undo has not been prepared" };
+  const before = json(change.before_value, {});
+  if (change.kind === "metadata" && !unchanged(await engine.asset(owner, change.asset), before)) {
+    return { conflict: "Restored metadata changed before acknowledgment" };
+  }
+  if (change.kind === "tag" && (await engine.asset(owner, change.asset)).tags?.some((tag) => tag.id === before.tagId)) {
+    return { conflict: "Tag membership changed before acknowledgment" };
+  }
+  if (change.kind === "album" && await engine.albumContains(owner, before.albumId, change.asset)) {
+    return { conflict: "Album membership changed before acknowledgment" };
+  }
+  if (change.kind === "cleanup" && isTrashed(await rawAsset(engine, owner, change.asset))) {
+    return { conflict: "Duplicate was not restored before acknowledgment" };
+  }
+  await sql`UPDATE changes SET status='undone',updated_at=now() WHERE owner=${owner.id} AND id=${changeId}`;
+  await sql`UPDATE assets SET locks=locks || '{"suppressed":true}'::jsonb WHERE owner=${owner.id} AND id=${change.asset}`;
+  return { undone: true };
 }
 
 export async function activity(sql, owner, { cursor = "0", limit = 50 } = {}) {

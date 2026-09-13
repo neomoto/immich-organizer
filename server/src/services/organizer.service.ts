@@ -27,6 +27,7 @@ import {
   OrganizerForwardOptions,
 } from 'src/services/organizer-contract';
 import { TagService } from 'src/services/tag.service';
+import { TrashService } from 'src/services/trash.service';
 import { getMyPartnerIds } from 'src/utils/asset.util';
 
 type MetadataValues = Partial<
@@ -852,6 +853,12 @@ export class OrganizerService extends BaseService {
     }
     if (change.kind === 'album') {
       await BaseService.create(AlbumService, this).removeAssets(auth, before.albumId, { ids: [asset.id] });
+      return this.forward(auth.user.id, `/undo/${id}/complete`, 'POST', {});
+    }
+    if (change.kind === 'cleanup') {
+      // The worker's prepare refuses to close until the duplicate is out of
+      // trash, so restore it natively before acknowledging.
+      await BaseService.create(TrashService, this).restoreAssets(auth, { ids: [asset.id] });
       return this.forward(auth.user.id, `/undo/${id}/complete`, 'POST', {});
     }
     // Native update DTOs cannot restore null GPS/description. Use the same

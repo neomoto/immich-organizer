@@ -12,7 +12,8 @@ import {
   requestStop,
   resumeRun,
 } from "../src/keeper/session.mjs";
-import { changeTask, mutateSuggestion, suggestionResult, syncSuggestions, validateTaskBody, writeProviderSettings } from "../src/family.mjs";
+import { applyPrivateEventGroups, autoAcceptFillSuggestions, changeTask, completeUndo, mutateSuggestion, prepareUndo, suggestionResult, syncCleanupSuggestions, syncSuggestions, validateTaskBody, writeProviderSettings } from "../src/family.mjs";
+import { Engine } from "../src/engine.mjs";
 import { KeeperHarness } from "../src/keeper/harness.mjs";
 import { withProviderCall } from "../src/keeper/provider.mjs";
 import { validateToolTranscript } from "../src/keeper/provider.mjs";
@@ -451,6 +452,261 @@ test("analysis and Keeper share two provider slots and one daily quota", { skip:
     assert.equal(results.filter((result) => result.status === "fulfilled").length, 2);
     assert.equal(maximum, 2);
     assert.ok(results.some((result) => result.status === "rejected" && result.reason.quota));
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("tag suggestions sync, auto-apply additively, journal per tag, and undo", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const assetId = randomUUID();
+    await sql`UPDATE owners SET settings=settings || '{"enabled":true,"automatic":true}'::jsonb WHERE id=${owner}`;
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${assetId},'tag-hash',${sql.json({ exifInfo: { description: "" }, tags: [{ id: "tag-existing", value: "Family" }] })},${sql.json({ evidence: [{ id: "ev-1", text: "Beach day" }] })},${sql.json({ patch: { description: "A caption" }, tags: ["AI/Beach", "AI/Sunset"] })},3,'analyzed')`;
+    await syncSuggestions(sql, { id: owner }, null);
+    const rows = await sql`SELECT kind,status,before_value,after_value FROM organizer_suggestions WHERE owner=${owner} AND asset=${assetId} ORDER BY kind`;
+    assert.deepEqual(rows.map((row) => row.kind), ["description", "tag"], "a proposal with tags yields both kinds");
+    const tagRow = rows.find((row) => row.kind === "tag");
+    assert.equal(tagRow.status, "pending");
+    assert.deepEqual(tagRow.after_value, { tags: ["AI/Beach", "AI/Sunset"] });
+    assert.deepEqual(tagRow.before_value, { tags: ["Family"] });
+    const nativeTags = { "AI/Beach": "t-beach", "AI/Sunset": "t-sunset" };
+    const calls = [];
+    const engine = {
+      asset: async (_o, id) => ({ id, exifInfo: { description: "", latitude: null, longitude: null }, tags: [{ id: "tag-existing", value: "Family" }] }),
+      api: async (_o, path, body, method) => {
+        calls.push([method, path, body]);
+        if (path === "/tags") return body.tags.map((name) => ({ id: nativeTags[name], value: name }));
+        return {};
+      },
+    };
+    await autoAcceptFillSuggestions(sql, engine, { id: owner, settings: { enabled: true, automatic: true, suggestDescriptions: true } });
+    const [accepted] = await sql`SELECT status FROM organizer_suggestions WHERE owner=${owner} AND asset=${assetId} AND kind='tag'`;
+    assert.equal(accepted.status, "accepted", "additive tags self-apply with the descriptions switch on");
+    const journal = await sql`SELECT asset,kind,status,after_value FROM changes WHERE owner=${owner} AND kind='tag' ORDER BY after_value->>'tagId'`;
+    assert.deepEqual(journal.map((row) => [row.asset, row.kind, row.status, row.after_value]), [
+      [assetId, "tag", "applied", { tagId: "t-beach", member: true }],
+      [assetId, "tag", "applied", { tagId: "t-sunset", member: true }],
+    ], "each membership lands in the rollback journal");
+    assert.deepEqual(calls.filter(([, path]) => path.startsWith("/tags/")).map(([, path]) => path).sort(),
+      ["/tags/t-beach/assets", "/tags/t-sunset/assets"], "each missing tag is applied natively");
+    // Undo removes the membership: prepare suppresses re-application, the
+    // bridge strips membership natively, complete verifies and closes.
+    const [tagChange] = await sql`SELECT * FROM changes WHERE owner=${owner} AND kind='tag' ORDER BY created_at LIMIT 1`;
+    const prepared = await prepareUndo(sql, engine, { id: owner }, tagChange.id);
+    assert.equal(prepared.conflict, undefined);
+    assert.equal(prepared.change.status, "applied");
+    const [undoing] = await sql`SELECT status FROM changes WHERE id=${tagChange.id}`;
+    assert.equal(undoing.status, "undoing");
+    const [suppressed] = await sql`SELECT locks->>'suppressed' suppressed FROM assets WHERE owner=${owner} AND id=${assetId}`;
+    assert.equal(suppressed.suppressed, "true", "undo suppresses re-application");
+    const restored = { asset: async (_o, id) => ({ id, tags: [] }), api: async () => ({}) };
+    assert.deepEqual(await completeUndo(sql, restored, { id: owner }, tagChange.id), { undone: true });
+    const [undone] = await sql`SELECT status FROM changes WHERE id=${tagChange.id}`;
+    assert.equal(undone.status, "undone");
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("tag suggestions wait for review when suggestDescriptions is off", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const assetId = randomUUID();
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${assetId},'tag-off','{}',${sql.json({ evidence: [] })},${sql.json({ patch: {}, tags: ["AI/Beach"] })},1,'analyzed')`;
+    await syncSuggestions(sql, { id: owner }, null);
+    const engine = { asset: async (_o, id) => ({ id, tags: [] }), api: async () => [] };
+    await autoAcceptFillSuggestions(sql, engine, { id: owner, settings: { enabled: true, automatic: true, suggestDescriptions: false } });
+    const [row] = await sql`SELECT status FROM organizer_suggestions WHERE owner=${owner} AND asset=${assetId} AND kind='tag'`;
+    assert.equal(row.status, "pending", "the descriptions switch gates the tag half too");
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("private event grouping is opt-in, idempotent, and journals undoable album changes", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const analysis = {
+      event: "Beach day",
+      date: { kind: "capture", precision: "day", confidence: "high", start: "2024-07-01", end: "2024-07-01" },
+      location: null,
+    };
+    const provenance = { group: "/source/roll", verified: true, captureDate: "2024-07-01T10:00:00+03:00" };
+    const mk = async () => {
+      const assetId = randomUUID();
+      await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,provenance,revision,status)
+        VALUES(${owner},${assetId},${"album-" + assetId},'{}',${sql.json(analysis)},'{"patch":{},"tags":[]}',${sql.json(provenance)},1,'analyzed')`;
+      return assetId;
+    };
+    const one = await mk();
+    const two = await mk();
+    const memberships = new Set();
+    const calls = [];
+    const engine = new Engine(sql, {}, {});
+    engine.asset = async (_o, id) => ({ id });
+    engine.api = async (_o, path, body, method) => {
+      const verb = method || (body ? "POST" : "GET");
+      calls.push([verb, path]);
+      if (path === "/albums" && verb === "GET") return [];
+      if (path === "/albums") return { id: "11111111-1111-4111-8111-111111111111", albumName: body.albumName, description: body.description };
+      if (path.startsWith("/albums?assetId=")) {
+        return memberships.has(path.split("assetId=")[1]) ? [{ id: "11111111-1111-4111-8111-111111111111" }] : [];
+      }
+      if (path === "/albums/11111111-1111-4111-8111-111111111111/assets" && verb === "PUT") {
+        for (const id of body.ids) memberships.add(id);
+        return {};
+      }
+      return {};
+    };
+    const settingsOn = { id: owner, settings: { enabled: true, privateEvents: true } };
+    await applyPrivateEventGroups(sql, engine, { id: owner, settings: { enabled: true } });
+    assert.equal(calls.length, 0, "grouping stays off without the explicit opt-in");
+    await applyPrivateEventGroups(sql, engine, settingsOn);
+    const [event] = await sql`SELECT * FROM events WHERE owner=${owner}`;
+    assert.ok(event, "the events row is created");
+    assert.equal(event.album, "11111111-1111-4111-8111-111111111111");
+    assert.equal(event.title, "AI · Beach day · 2024-07-01");
+    assert.deepEqual([...event.data.assetIds].sort(), [one, two].sort());
+    const journal = await sql`SELECT asset,kind,status,after_value FROM changes WHERE owner=${owner} AND kind='album' ORDER BY asset`;
+    assert.deepEqual(journal.map((row) => [row.asset, row.kind, row.status, row.after_value]), [
+      [one, "album", "applied", { albumId: "11111111-1111-4111-8111-111111111111", member: true }],
+      [two, "album", "applied", { albumId: "11111111-1111-4111-8111-111111111111", member: true }],
+    ].sort((a, b) => a[0].localeCompare(b[0])));
+    await applyPrivateEventGroups(sql, engine, settingsOn);
+    assert.equal(calls.filter(([, path]) => path === "/albums/11111111-1111-4111-8111-111111111111/assets").length, 2,
+      "grouped assets are skipped on the next pass");
+    assert.equal((await sql`SELECT count(*)::int count FROM changes WHERE owner=${owner} AND kind='album'`)[0].count, 2,
+      "no duplicate journal rows on re-runs");
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("cleanup suggestions are review-only; acceptance trashes duplicates and undo restores", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    const anchorId = randomUUID();
+    const duplicateId = randomUUID();
+    const dupA = randomUUID();
+    const dupB = randomUUID();
+    const dupC = randomUUID();
+    const trashed = new Set();
+    let live = [];
+    const group = (duplicateGroupId, ids, keepId = anchorId) => [{
+      duplicateId: duplicateGroupId,
+      suggestedKeepAssetIds: keepId ? [keepId] : [],
+      assets: ids.map((id, index) => ({
+        id,
+        ownerId: owner,
+        isTrashed: trashed.has(id),
+        deletedAt: trashed.has(id) ? "2026-01-01T00:00:00.000Z" : null,
+        originalFileName: `photo-${index}.jpg`,
+        exifInfo: { fileSizeInByte: 100 - index },
+      })),
+    }];
+    const calls = [];
+    const engine = {
+      asset: async (_o, id) => ({ id, tags: [] }),
+      api: async (_o, path, body, method) => {
+        calls.push([method, path, body]);
+        if (path === "/duplicates") return live;
+        if (path === "/assets" && method === "DELETE") {
+          for (const id of body.ids) trashed.add(id);
+          return {};
+        }
+        if (path.startsWith("/assets/")) {
+          const id = path.split("/")[2];
+          return { id, ownerId: owner, isTrashed: trashed.has(id), deletedAt: trashed.has(id) ? "2026-01-01T00:00:00.000Z" : null };
+        }
+        return {};
+      },
+    };
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${anchorId},'anchor','{}','{"evidence":[]}','{"patch":{},"tags":[]}',5,'analyzed')`;
+    const settings = { id: owner, settings: { enabled: true, suggestCleanup: true } };
+    const fetchRow = async () => (await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner} AND kind='cleanup' AND after_value->>'duplicateId'=${duplicateId}`)[0];
+    live = group(duplicateId, [anchorId, dupA, dupB]);
+    await syncCleanupSuggestions(sql, engine, settings);
+    const suggestion = await fetchRow();
+    assert.ok(suggestion, "the duplicate group becomes a cleanup suggestion");
+    assert.equal(suggestion.asset, anchorId, "the suggestion anchors on a cached asset");
+    assert.deepEqual(suggestion.after_value, { duplicateId, keepAssetId: anchorId, trashAssetIds: [dupA, dupB].sort() });
+    assert.equal(suggestion.evidence[0].id, duplicateId);
+    assert.match(suggestion.evidence[0].text, /duplicate/i);
+    assert.equal((await syncCleanupSuggestions(sql, engine, { id: owner, settings: { enabled: true } }) ?? true), true,
+      "the pass is inert without suggestCleanup");
+    // Review-only: even with automatic processing the destructive kind never self-applies.
+    await autoAcceptFillSuggestions(sql, engine, { id: owner, settings: { enabled: true, automatic: true, suggestCleanup: true } });
+    assert.equal((await fetchRow()).status, "pending", "cleanup never self-applies");
+    assert.equal((await sql`SELECT count(*)::int count FROM changes WHERE owner=${owner}`)[0].count, 0,
+      "no journal rows exist before review");
+    // Acceptance demands explicit review and unchanged membership evidence.
+    const unreviewed = await mutateSuggestion(sql, engine, { id: owner }, suggestion.id,
+      { expectedRevision: String(suggestion.asset_revision), expectedEvidenceRevision: "deadbeef", reviewed: true }, "accept");
+    assert.equal(unreviewed.code, "evidence_changed");
+    const drifted = await mutateSuggestion(sql, engine, { id: owner }, suggestion.id,
+      { expectedRevision: String(suggestion.asset_revision), expectedEvidenceRevision: suggestion.evidence_revision }, "accept");
+    assert.equal(drifted.code, "review_required");
+    // A dissolved group stales its pending suggestion; the same membership
+    // stays stale, while a membership change recomputes evidence and resurfaces.
+    live = [];
+    await syncCleanupSuggestions(sql, engine, settings);
+    assert.equal((await fetchRow()).status, "stale");
+    live = group(duplicateId, [anchorId, dupA, dupB]);
+    await syncCleanupSuggestions(sql, engine, settings);
+    assert.equal((await fetchRow()).status, "stale", "unchanged membership does not resurface a stale suggestion");
+    live = group(duplicateId, [anchorId, dupA, dupB, dupC]);
+    await syncCleanupSuggestions(sql, engine, settings);
+    const resurfaced = await fetchRow();
+    assert.equal(resurfaced.status, "pending", "changed membership resurfaces the group");
+    assert.deepEqual(resurfaced.after_value.trashAssetIds, [dupA, dupB, dupC].sort());
+    assert.equal(resurfaced.id, suggestion.id, "the suggestion id stays keyed to the duplicate group");
+    // A dismissal stays dismissed while the membership holds: a second group
+    // exercises dismissal independently of the group under acceptance.
+    const secondAnchor = randomUUID();
+    const dupE = randomUUID();
+    const secondGroupId = randomUUID();
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES(${owner},${secondAnchor},'anchor2','{}','{"evidence":[]}','{"patch":{},"tags":[]}',1,'analyzed')`;
+    live = [...group(duplicateId, [anchorId, dupA, dupB, dupC]), ...group(secondGroupId, [secondAnchor, dupE], null)];
+    await syncCleanupSuggestions(sql, engine, settings);
+    const [dismissable] = await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner} AND kind='cleanup' AND after_value->>'duplicateId'=${secondGroupId}`;
+    assert.equal(dismissable.status, "pending");
+    await mutateSuggestion(sql, engine, { id: owner }, dismissable.id,
+      { expectedRevision: String(dismissable.asset_revision), expectedEvidenceRevision: dismissable.evidence_revision }, "dismiss");
+    await syncCleanupSuggestions(sql, engine, settings);
+    assert.equal((await sql`SELECT status FROM organizer_suggestions WHERE id=${dismissable.id}`)[0].status, "dismissed",
+      "unchanged membership keeps the dismissal");
+    assert.equal((await fetchRow()).status, "pending", "the primary group stays pending");
+    // Reviewed acceptance trashes every duplicate natively, journaled write-ahead.
+    const pending = await fetchRow();
+    const accepted = await mutateSuggestion(sql, engine, { id: owner }, pending.id,
+      { expectedRevision: String(pending.asset_revision), expectedEvidenceRevision: pending.evidence_revision, reviewed: true }, "accept");
+    assert.equal(accepted.conflict, undefined);
+    assert.equal(accepted.suggestion.status, "accepted");
+    const journal = await sql`SELECT id,asset,kind,status,before_value,after_value FROM changes WHERE owner=${owner} AND kind='cleanup' ORDER BY asset`;
+    assert.deepEqual(journal.map((row) => [row.asset, row.status, row.after_value.isTrashed, row.before_value.isTrashed, row.after_value.keepAssetId]), [
+      [dupA, "applied", true, false, anchorId],
+      [dupB, "applied", true, false, anchorId],
+      [dupC, "applied", true, false, anchorId],
+    ].sort((a, b) => a[0].localeCompare(b[0])));
+    // Undo restores: blocked until the native restore actually un-trashes.
+    const change = journal[0];
+    const prepared = await prepareUndo(sql, engine, { id: owner }, change.id);
+    assert.equal(prepared.conflict, undefined);
+    assert.equal(prepared.change.status, "applied");
+    assert.equal((await completeUndo(sql, engine, { id: owner }, change.id)).conflict,
+      "Duplicate was not restored before acknowledgment");
+    trashed.delete(change.asset);
+    assert.deepEqual(await completeUndo(sql, engine, { id: owner }, change.id), { undone: true });
+    assert.equal((await sql`SELECT status FROM changes WHERE id=${change.id}`)[0].status, "undone");
   } finally {
     await cleanup(fixture_);
   }

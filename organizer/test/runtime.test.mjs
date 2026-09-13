@@ -98,8 +98,8 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
       // run syncs them and runs the fill-only auto-accept pass.
       const acceptedList = await until(
         async () => success(await api('/organizer/suggestions?status=accepted&assetId=' + id)).suggestions,
-        list => list.some(s => s.kind === 'description'),
-        'fill-only suggestion did not self-apply',
+        list => list.some(s => s.kind === 'description') && list.some(s => s.kind === 'tag'),
+        'fill-only suggestions did not self-apply',
       );
       const canonical = await until(async () => success(await api('/assets/' + id)), a =>
         a.exifInfo?.description === analysis.result.caption &&
@@ -107,12 +107,22 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
         a.exifInfo?.longitude === 2.3522,
       'the self-applied fill did not settle canonically');
       assert.ok(canonical.exifInfo.description);
-      assert.equal(canonical.tags.some(tag => tag.value === 'AI/Synthetic'), false);
+      // Tag suggestions are purely additive, so with suggestDescriptions on
+      // (the default) and automatic processing they self-apply alongside the
+      // fill — and land in the rollback journal as native tag changes.
+      const tagged = await until(async () => success(await api('/assets/' + id)), a =>
+        a.tags?.some(tag => tag.value === 'AI/Synthetic'),
+      'the self-applied tags did not settle canonically');
+      assert.equal(tagged.tags.some(tag => tag.value === 'AI/Synthetic'), true);
       const description = acceptedList.find(s => s.kind === 'description');
       assert.equal(description.after.description, analysis.result.caption);
       assert.equal(description.before.latitude ?? null, null);
+      const tagSuggestion = acceptedList.find(s => s.kind === 'tag');
+      assert.deepEqual(tagSuggestion.after.tags, ['AI/Synthetic']);
+      assert.ok(success(await api('/organizer/history')).some(c => c.kind === 'tag' && c.status === 'applied'),
+        'auto-applied tags must be journaled for rollback');
       const pending = success(await api('/organizer/suggestions?status=pending&assetId=' + id)).suggestions;
-      assert.equal(pending.some(s => s.kind === 'tag'), false, 'unappliable kinds must not be suggested');
+      assert.equal(pending.some(s => s.kind === 'tag'), false, 'an accepted tag suggestion must not reappear as pending');
       const replay = await api(`/organizer/suggestions/${description.id}/accept`, {
         expectedRevision: description.assetRevision,
         expectedEvidenceRevision: description.evidenceRevision,

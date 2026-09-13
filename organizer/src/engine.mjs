@@ -570,48 +570,56 @@ export class Engine {
             .sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${id}`;
         }
     }
+    await this.groupEvent(o, a, row, result, mutate);
+  }
+
+  /** Group one analyzed asset into its private event album. Idempotent: the
+   * events row and the native album are found or created under an advisory
+   * lock, membership is added once, and each addition is journaled
+   * write-ahead as an undoable 'album' change. `mutate` is the caller's
+   * liveness-gated native write wrapper. */
+  async groupEvent(o, a, row, result, mutate) {
     const key = eventKey(o.id, result, row.provenance);
-    if (key) {
-      // Advisory lock avoids creating the same album from parallel asset jobs.
-      const event = await this.sql.begin(async (sql) => {
-        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`;
-        let [event] =
-          await sql`SELECT * FROM events WHERE owner=${o.id} AND id=${key}`;
-        if (!event) {
-          const title = `AI · ${result.event} · ${result.date.start}`;
-          const albums = await this.api(o, "/albums");
-          const album =
-            albums.find(
-              (x) =>
-                x.albumName === title && x.description === `organizer:${key}`,
-            ) ||
-            (await mutate(o, "/albums", {
-              albumName: title,
-              description: `organizer:${key}`,
-            }));
-          [event] =
-            await sql`INSERT INTO events(owner,id,title,album,data) VALUES(${o.id},${key},${title},${album.id},${sql.json({ date: result.date, location: result.location, assetIds: [a.id] })}) RETURNING *`;
-          } else {
-            await sql`UPDATE events SET data=jsonb_set(coalesce(data,'{}'::jsonb),'{assetIds}',
-              (SELECT to_jsonb(array_agg(DISTINCT value)) FROM jsonb_array_elements_text(coalesce(data->'assetIds','[]'::jsonb) || ${sql.json([a.id])}::jsonb) value))
-              WHERE owner=${o.id} AND id=${key}`;
-          }
-        return event;
-      });
-      if (!(await this.albumContains(o, event.album, a.id))) {
-        const id = randomUUID();
-        await this
-          .sql`INSERT INTO changes(id,owner,asset,kind,before_value,after_value)
-            VALUES(${id},${o.id},${a.id},'album',${this.sql.json({ albumId: event.album, member: false })},${this.sql.json({ albumId: event.album, member: true })})`;
-        await mutate(
-          o,
-          `/albums/${event.album}/assets`,
-          { ids: [a.id] },
-          "PUT",
-        );
-        await this
-          .sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${id}`;
+    if (!key) return;
+    // Advisory lock avoids creating the same album from parallel asset jobs.
+    const event = await this.sql.begin(async (sql) => {
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`;
+      let [event] =
+        await sql`SELECT * FROM events WHERE owner=${o.id} AND id=${key}`;
+      if (!event) {
+        const title = `AI · ${result.event} · ${result.date.start}`;
+        const albums = await this.api(o, "/albums");
+        const album =
+          albums.find(
+            (x) =>
+              x.albumName === title && x.description === `organizer:${key}`,
+          ) ||
+          (await mutate(o, "/albums", {
+            albumName: title,
+            description: `organizer:${key}`,
+          }));
+        [event] =
+          await sql`INSERT INTO events(owner,id,title,album,data) VALUES(${o.id},${key},${title},${album.id},${sql.json({ date: result.date, location: result.location, assetIds: [a.id] })}) RETURNING *`;
+      } else {
+        await sql`UPDATE events SET data=jsonb_set(coalesce(data,'{}'::jsonb),'{assetIds}',
+          (SELECT to_jsonb(array_agg(DISTINCT value)) FROM jsonb_array_elements_text(coalesce(data->'assetIds','[]'::jsonb) || ${sql.json([a.id])}::jsonb) value))
+          WHERE owner=${o.id} AND id=${key}`;
       }
+      return event;
+    });
+    if (!(await this.albumContains(o, event.album, a.id))) {
+      const id = randomUUID();
+      await this
+        .sql`INSERT INTO changes(id,owner,asset,kind,before_value,after_value)
+            VALUES(${id},${o.id},${a.id},'album',${this.sql.json({ albumId: event.album, member: false })},${this.sql.json({ albumId: event.album, member: true })})`;
+      await mutate(
+        o,
+        `/albums/${event.album}/assets`,
+        { ids: [a.id] },
+        "PUT",
+      );
+      await this
+        .sql`UPDATE changes SET status='applied',updated_at=now() WHERE id=${id}`;
     }
   }
 }
