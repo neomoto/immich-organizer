@@ -79,7 +79,7 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
         originalExif: { DateTimeOriginal: '2014:08:12 10:00:00', OffsetTimeOriginal: '+03:00' },
       }] }));
     });
-    await t.test('automatic analysis creates durable review suggestions without canonical writes', async () => {
+    await t.test('automatic analysis fills empty fields through the journaled suggestion path', async () => {
       success(await api('/organizer/settings', { automatic: true }, 'PUT'));
       const run = success(await api('/organizer/runs', { assetIds: [id], limit: 1, reanalyze: true }));
       await until(async () => success(await api('/organizer/status')).runs.find(r => r.id === run.runId), r => r?.status === 'complete', 'automatic inventory did not finish');
@@ -89,39 +89,30 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
           a?.result?.contextHash && a.result.contextHash !== previousAnalysisMarker,
         'automatic analysis did not finish a new revision',
       );
-      // The automatic switch no longer writes canonical fields: enrichment is
-      // review-gated (PLAN 'Separate enrichment from edits', task 06).
-      const untouched = success(await api('/assets/' + id));
-      assert.equal(untouched.exifInfo.latitude ?? null, null);
-      assert.equal(untouched.exifInfo.longitude ?? null, null);
-      assert.equal(untouched.exifInfo.description || '', '');
-      assert.equal(untouched.tags.some(tag => tag.value === 'AI/Synthetic'), false, 'tags must not be written without review');
-      assert.equal((success(await api('/albums?assetId=' + id))).length, 0, 'no automatic event album');
-      const suggestions = await until(
-        async () => success(await api('/organizer/suggestions?status=pending&assetId=' + id)).suggestions,
-        list => list.some(s => s.kind === 'description'),
-        'durable suggestions did not appear',
-      );
-      assert.equal(suggestions.some(s => s.kind === 'tag'), false, 'unappliable kinds must not be suggested');
-      // A combined proposal becomes one revision-bound description suggestion
-      // whose patch carries the caption and the approximate GPS together.
-      const description = suggestions.find(s => s.kind === 'description');
-      assert.equal(description.after.description, analysis.result.caption);
-      assert.equal(description.after.latitude, 48.8566);
-      assert.equal(description.after.longitude, 2.3522);
-      assert.equal(description.before.latitude ?? null, null);
       assert.equal(analysis.proposal.locationApproximate, true);
-      const accepted = success(await api(`/organizer/suggestions/${description.id}/accept`, {
-        expectedRevision: description.assetRevision,
-        expectedEvidenceRevision: description.evidenceRevision,
-      }));
-      assert.equal(accepted.suggestion.status, 'accepted');
+      assert.equal((success(await api('/albums?assetId=' + id))).length, 0, 'no automatic event album');
+      // The proposal only fills previously-empty fields (caption + GPS), so
+      // with automatic processing on it applies itself through the same
+      // CAS-protected acceptance path.
+      // Suggestions materialize lazily: the first suggestions GET after the
+      // run syncs them and runs the fill-only auto-accept pass.
+      const acceptedList = await until(
+        async () => success(await api('/organizer/suggestions?status=accepted&assetId=' + id)).suggestions,
+        list => list.some(s => s.kind === 'description'),
+        'fill-only suggestion did not self-apply',
+      );
       const canonical = await until(async () => success(await api('/assets/' + id)), a =>
         a.exifInfo?.description === analysis.result.caption &&
         a.exifInfo?.latitude === 48.8566 &&
         a.exifInfo?.longitude === 2.3522,
-      'accepted suggestions did not settle canonically');
+      'the self-applied fill did not settle canonically');
       assert.ok(canonical.exifInfo.description);
+      assert.equal(canonical.tags.some(tag => tag.value === 'AI/Synthetic'), false);
+      const description = acceptedList.find(s => s.kind === 'description');
+      assert.equal(description.after.description, analysis.result.caption);
+      assert.equal(description.before.latitude ?? null, null);
+      const pending = success(await api('/organizer/suggestions?status=pending&assetId=' + id)).suggestions;
+      assert.equal(pending.some(s => s.kind === 'tag'), false, 'unappliable kinds must not be suggested');
       const replay = await api(`/organizer/suggestions/${description.id}/accept`, {
         expectedRevision: description.assetRevision,
         expectedEvidenceRevision: description.evidenceRevision,

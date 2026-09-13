@@ -29,6 +29,7 @@ import {
   getSuggestion,
   getTask,
   getTaskAssets,
+  autoAcceptFillSuggestions,
   listSuggestions,
   loadProviderSettings,
   mutateSuggestion,
@@ -378,6 +379,7 @@ async function handle(req) {
         return [200, result];
       }
       if (path === '/suggestions' && req.method === 'GET') {
+        await autoAcceptFillSuggestions(sql, engine, o);
         return [200, await listSuggestions(sql, o, {
           cursor: url.searchParams.get('cursor') || '0',
           limit: url.searchParams.get('limit') || 50,

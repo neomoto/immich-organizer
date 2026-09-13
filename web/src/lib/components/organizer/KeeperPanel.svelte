@@ -111,6 +111,7 @@
   let incomingEnabled = $state(false);
   let privateEvents = $state(false);
   let backgroundProcessing = $state(true);
+  let autoFillFields = $state(false);
   let suggestDates = $state(true);
   let suggestPlaces = $state(true);
   let suggestDescriptions = $state(true);
@@ -571,6 +572,7 @@
   function applySettings(next: Record<string, boolean | number | string>) {
     incomingEnabled = next.incomingEnabled === true;
     backgroundProcessing = next.enabled !== false;
+    autoFillFields = next.automatic === true;
     privateEvents = next.privateEvents === true;
     suggestDates = next.suggestDates !== false;
     suggestPlaces = next.suggestPlaces !== false;
@@ -1055,6 +1057,21 @@
               void updateSettings(
                 { enabled: value },
                 value ? 'Background processing resumed.' : 'Background processing paused.',
+              );
+            }}
+          /></label
+        ><label
+          ><span>Fill empty fields automatically</span><input
+            type="checkbox"
+            bind:checked={autoFillFields}
+            disabled={busy}
+            onchange={(event) => {
+              const value = event.currentTarget.checked;
+              void updateSettings(
+                { automatic: value },
+                value
+                  ? 'Empty fields will fill automatically; every fill is journaled and undoable.'
+                  : 'Every change will wait for review.',
               );
             }}
           /></label

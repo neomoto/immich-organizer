@@ -457,6 +457,7 @@ export async function processTask(sql, engine) {
   } else {
     await syncSuggestions(sql, owner, null);
   }
+  await autoAcceptFillSuggestions(sql, engine, owner);
   return true;
 }
 
@@ -524,6 +525,35 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
       // evidence actually changes.
       await sql`UPDATE organizer_suggestions SET status='stale',updated_at=now()
         WHERE owner=${owner.id} AND asset=${row.id} AND kind=${kind} AND status='pending' AND evidence_revision<>${evidenceRevision}`;
+    }
+  }
+}
+
+const emptyValue = (value) => value === null || value === undefined || value === "";
+
+/** A proposal that only fills previously-empty fields never overwrites user
+ * data. With automatic processing on, such suggestions apply themselves
+ * through the same CAS-protected acceptance path and land in the history
+ * journal for rollback; anything that would replace an existing value, or
+ * that trips a lock/conflict, stays pending for review. */
+function fillsOnlyEmptyFields(before, after) {
+  const keys = Object.keys(after);
+  return keys.length > 0 && keys.every((key) => emptyValue(before[key]));
+}
+
+export async function autoAcceptFillSuggestions(sql, engine, owner) {
+  if (owner.settings?.enabled === false || owner.settings?.automatic !== true) return;
+  const rows = await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner.id} AND status='pending'`;
+  for (const row of rows) {
+    if (!fillsOnlyEmptyFields(json(row.before_value, {}), json(row.after_value, {}))) continue;
+    try {
+      await mutateSuggestion(sql, engine, owner, row.id, {
+        expectedRevision: String(row.asset_revision),
+        expectedEvidenceRevision: row.evidence_revision,
+      }, "accept");
+    } catch {
+      // Operational failures (native unreachable) leave the suggestion
+      // pending; the next sync retries.
     }
   }
 }

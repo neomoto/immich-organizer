@@ -278,6 +278,53 @@ test("fresh evidence supersedes older pending suggestions of the same kind", { s
   }
 });
 
+test("fill-only suggestions self-apply; overwrites and locked fields stay pending", { skip: !database }, async () => {
+  const fixture_ = await fixture();
+  try {
+    const { sql, owner } = fixture_;
+    await sql`UPDATE owners SET settings=settings || '{"enabled":true,"automatic":true}'::jsonb WHERE id=${owner}`;
+    const mk = async (suffix, exifDescription, locks) => {
+      const assetId = randomUUID();
+      const checksum = `hash-${suffix}`;
+      const caption = `New caption ${suffix}`;
+      await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,locks,status)
+        VALUES(${owner},${assetId},${checksum},${sql.json({ exifInfo: { description: exifDescription } })},${sql.json({ a: suffix })},${sql.json({ patch: { description: caption } })},${suffix},${sql.json(locks)},'analyzed')`;
+      return assetId;
+    };
+    const emptyAsset = await mk(1, "", {});
+    const filledAsset = await mk(2, "Existing user text", {});
+    const lockedAsset = await mk(3, "", { description: true });
+    const { autoAcceptFillSuggestions, syncSuggestions } = await import("../src/family.mjs");
+    await syncSuggestions(sql, { id: owner }, null);
+    const calls = [];
+    const fakeEngine = {
+      asset: async (o, id) => ({
+        id,
+        exifInfo: { description: id === filledAsset || id === lockedAsset ? "" : "", latitude: null, longitude: null },
+      }),
+      api: async (o, path, body, method) => {
+        calls.push([method, path, body]);
+        return {};
+      },
+    };
+    await autoAcceptFillSuggestions(sql, fakeEngine, { id: owner, settings: { enabled: true, automatic: true } });
+    const rows = await sql`SELECT s.asset, s.status FROM organizer_suggestions s WHERE s.owner=${owner}`;
+    const byAsset = new Map(rows.map((row) => [row.asset, row.status]));
+    assert.equal(byAsset.get(emptyAsset), "accepted", "fill-only suggestion applies itself");
+    assert.equal(byAsset.get(filledAsset), "pending", "overwrite of existing text stays pending");
+    assert.equal(byAsset.get(lockedAsset), "pending", "locked field stays pending");
+    const journal = await sql`SELECT asset,status FROM changes WHERE owner=${owner} AND kind='metadata'`;
+    assert.deepEqual(journal.map((row) => [row.asset, row.status]), [[emptyAsset, "applied"]],
+      "the auto-applied fill lands in the rollback journal");
+    assert.equal(calls.length, 1, "exactly one native metadata write happens");
+    // The gate respects the off switch.
+    await autoAcceptFillSuggestions(sql, fakeEngine, { id: owner, settings: { enabled: true, automatic: false } });
+    assert.equal(calls.length, 1, "nothing auto-applies while automatic is off");
+  } finally {
+    await cleanup(fixture_);
+  }
+});
+
 test("provider settings reject mode and transport mismatches", async () => {
   await assert.rejects(() => writeProviderSettings(null, null, { mode: "direct", visionTransport: "http" }, { mode: "zai-coding-plan" }),
     /mcp vision transport/u);

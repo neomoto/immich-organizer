@@ -233,6 +233,10 @@ export function organizerRetryTask(id: string, signal?: AbortSignal) {
   return organizer<OrganizerTask>(`/tasks/${id}/retry`, {}, 'POST', signal);
 }
 
+export function organizerUndoChange(id: string, signal?: AbortSignal) {
+  return organizer<{ undone: boolean }>(`/undo/${id}`, {}, 'POST', signal);
+}
+
 export function organizerTaskStop(id: string, signal?: AbortSignal) {
   return organizer<OrganizerTask>(`/tasks/${id}/stop`, {}, 'POST', signal);
 }

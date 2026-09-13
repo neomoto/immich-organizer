@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import UserPageLayout from '$lib/components/layouts/UserPageLayout.svelte';
-  import { organizer, type Change, type Event, type OrganizerStatus } from '$lib/components/organizer/api';
+  import { organizer, organizerUndoChange, type Change, type Event, type OrganizerStatus } from '$lib/components/organizer/api';
   import { Route } from '$lib/route';
   import type { PageData } from './$types';
 
@@ -13,6 +13,7 @@
   let status = $state<OrganizerStatus | null>(null);
   let events = $state<Event[]>([]);
   let history = $state<Change[]>([]);
+  let undoingId = $state<string | null>(null);
   let loading = $state(true);
   let refreshing = $state(false);
   let error = $state('');
@@ -174,10 +175,28 @@
         </div>
         <div class="family-activity-list family-activity-list--changes">
           {#each history.slice(0, 12) as change (change.id)}
-            <a href={Route.viewAsset({ id: change.asset })}>
-              <strong>{change.kind}</strong>
-              <span>{change.status} · {formatDate(change.created_at)}</span>
-            </a>
+            <div class="family-activity-change">
+              <a href={Route.viewAsset({ id: change.asset })}>
+                <strong>{change.kind}</strong>
+                <span>{change.status} · {formatDate(change.created_at)}</span>
+              </a>
+              {#if change.status === 'applied'}
+                <button
+                  type="button"
+                  class="family-change-undo"
+                  disabled={undoingId === change.id}
+                  onclick={async () => {
+                    undoingId = change.id;
+                    try {
+                      await organizerUndoChange(change.id);
+                      await refresh();
+                    } finally {
+                      undoingId = null;
+                    }
+                  }}>Undo</button
+                >
+              {/if}
+            </div>
           {:else}
             <p class="family-list-empty">No reviewed changes have been recorded.</p>
           {/each}
