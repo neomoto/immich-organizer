@@ -110,6 +110,7 @@
   let loadGeneration = 0;
   let incomingEnabled = $state(false);
   let privateEvents = $state(false);
+  let backgroundProcessing = $state(true);
   let suggestDates = $state(true);
   let suggestPlaces = $state(true);
   let suggestDescriptions = $state(true);
@@ -143,7 +144,9 @@
     taskFilter === 'Active' ? activeTasks : taskFilter === 'Scheduled' ? scheduledTasks : completedTasks,
   );
   const attentionTasks = $derived(tasks.filter((task) => task.status === 'failed' || task.status === 'waiting'));
-  const attentionCount = $derived(suggestions.length + attentionTasks.length);
+  // Only suggestions are reviewable; waiting or failed tasks are Inbox
+  // attention, not Review items.
+  const reviewCount = $derived(suggestions.length);
   const incomingActive = $derived(incomingEnabled && settings?.settings.enabled !== false);
 
   function labelForOperation(value?: string) {
@@ -569,6 +572,7 @@
 
   function applySettings(next: Record<string, boolean | number | string>) {
     incomingEnabled = next.incomingEnabled === true;
+    backgroundProcessing = next.enabled !== false;
     privateEvents = next.privateEvents === true;
     suggestDates = next.suggestDates !== false;
     suggestPlaces = next.suggestPlaces !== false;
@@ -633,8 +637,8 @@
       <p>Reviewable photo work runs in the background. Search and browsing stay available while it works.</p>
     </div>
     <div class="keeper-heading-actions">
-      {#if attentionCount > 0}<span class="keeper-attention-badge" aria-label={`${attentionCount} items need attention`}
-          >{attentionCount} to review</span
+      {#if reviewCount > 0}<span class="keeper-attention-badge" aria-label={`${reviewCount} items need attention`}
+          >{reviewCount} to review</span
         >{/if}<button
         type="button"
         class="keeper-button keeper-button--quiet"
@@ -662,7 +666,7 @@
         class:keeper-tab--active={tab === item}
         aria-current={tab === item ? 'page' : undefined}
         onclick={() => setTab(item)}
-        >{item}{item === 'Review' && attentionCount > 0 ? ` (${attentionCount})` : ''}</button
+        >{item}{item === 'Review' && reviewCount > 0 ? ` (${reviewCount})` : ''}</button
       >{/each}
   </nav>
   {#if error}<p class="keeper-feedback keeper-feedback--error" role="alert">{error}</p>{/if}
@@ -1045,6 +1049,20 @@
               );
             }}
           /></label
+        ><label
+          ><span>Background processing</span><input
+            type="checkbox"
+            bind:checked={backgroundProcessing}
+            disabled={busy}
+            onchange={(event) => {
+              const value = event.currentTarget.checked;
+              void updateSettings(
+                { enabled: value },
+                value ? 'Background processing resumed.' : 'Background processing paused.',
+              );
+            }}
+          /></label
+        >
         ><label
           ><span>Create private event groups</span><input
             type="checkbox"
