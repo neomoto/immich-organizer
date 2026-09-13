@@ -13,25 +13,8 @@
     organizerSuggestions,
     organizerTask,
     organizerTaskAssets,
-    isKeeperContextCapabilityRejection,
-    keeperCreateSession,
-    keeperEnqueueContextualMessage,
-    keeperEnqueueLegacyMessage,
-    keeperEnqueueMessage,
-    keeperEvents,
-    keeperMessages,
-    keeperResume,
-    keeperSchedule,
-    keeperSessions,
-    keeperSessionRuns,
-    keeperSetSchedule,
-    keeperStop,
     OrganizerRequestError,
     type ActivityItem,
-    type KeeperEvent,
-    type KeeperMessage,
-    type KeeperRun,
-    type KeeperSession,
     type OrganizerStatus,
     type OrganizerTask,
     type KeeperOperation,
@@ -78,20 +61,7 @@
   let error = $state('');
   let notice = $state('');
   let settings = $state<OrganizerStatus | null>(null);
-  let legacyMode = $state(false);
   let needsConnect = $state(false);
-  let legacySessions = $state<KeeperSession[]>([]);
-  let legacySessionId = $state('');
-  let legacyRun = $state<KeeperRun | null>(null);
-  let legacySchedule = $state<{ enabled: boolean; hour: number; time_zone: string } | null>(null);
-  let legacyDraft = $state('');
-  let legacyMessages = $state<KeeperMessage[]>([]);
-  let legacyEvents = $state<KeeperEvent[]>([]);
-  let legacyLoadedSession = $state('');
-  let legacyLoadedRun = $state('');
-  let pendingLegacy = $state('');
-  let legacyNotice = $state('');
-  let legacyGeneration = 0;
   let loadGeneration = 0;
   let incomingEnabled = $state(false);
   let privateEvents = $state(false);
@@ -351,15 +321,6 @@
     );
   }
 
-  function isUnsupportedRoutesError(value: unknown): value is OrganizerRequestError {
-    return value instanceof OrganizerRequestError && value.status === 404;
-  }
-
-  function lastLegacySeq(records: Array<{ seq: string | number }>) {
-    const last = records.at(-1);
-    return last === undefined ? undefined : String(last.seq);
-  }
-
   function statusLabel(status: string) {
     switch (status) {
       case 'queued': {
@@ -433,230 +394,6 @@
     await focusAfterTick('#keeper-composer-heading');
   }
 
-  async function loadLegacy() {
-    loading = true;
-    const generation = ++legacyGeneration;
-    try {
-      const [sessionPage, nextSchedule] = await Promise.all([keeperSessions(undefined, 50), keeperSchedule()]);
-      if (generation !== legacyGeneration) {
-        return;
-      }
-      legacySessions = sessionPage.sessions;
-      legacySchedule = nextSchedule;
-      const keepCurrent = legacySessionId && legacySessions.some((session) => session.id === legacySessionId);
-      const saved = legacySessions.find((session) => session.id === familyKeeperStore.activeSessionId);
-      const preferred = keepCurrent ? legacySessionId : saved?.id || legacySessions[0]?.id || '';
-      if (!preferred) {
-        legacySessionId = '';
-        legacyMessages = [];
-        legacyRun = null;
-        legacyEvents = [];
-        legacyLoadedSession = '';
-        legacyLoadedRun = '';
-        return;
-      }
-      legacySessionId = preferred;
-      await loadLegacyContent(preferred, false, generation);
-    } catch (error_) {
-      if (generation === legacyGeneration) {
-        error = error_ instanceof Error ? error_.message : String(error_);
-      }
-    } finally {
-      if (generation === legacyGeneration) {
-        loading = false;
-      }
-    }
-  }
-
-  function selectLegacySession(sessionId: string) {
-    if (legacySessionId === sessionId) {
-      return;
-    }
-    legacySessionId = sessionId;
-    familyKeeperStore.setActiveSession(sessionId);
-    legacyMessages = [];
-    legacyRun = null;
-    legacyEvents = [];
-    legacyLoadedSession = '';
-    legacyLoadedRun = '';
-    void loadLegacyContent(sessionId, false);
-  }
-
-  /** Loads one session's messages, latest run, and run events. Polling passes
-   * `accumulate` so pages already seen are kept and only newer rows append;
-   * superseded responses (a newer selection or reload) are dropped. */
-  async function loadLegacyContent(sessionId: string, accumulate: boolean, parentGeneration?: number) {
-    const generation = parentGeneration ?? ++legacyGeneration;
-    const maxPages = 10;
-    try {
-      const sameSession = accumulate && legacyLoadedSession === sessionId;
-      const runPage = await keeperSessionRuns(sessionId);
-      if (generation !== legacyGeneration) {
-        return;
-      }
-      const nextRun = runPage.runs[0] || null;
-      const sameRun = sameSession && !!nextRun && legacyLoadedRun === nextRun.id;
-      const messages: KeeperMessage[] = [];
-      let messageCursor = sameSession ? lastLegacySeq(legacyMessages) : undefined;
-      for (let page = 0; page < maxPages; page += 1) {
-        const messagePage = await keeperMessages(sessionId, messageCursor, 100);
-        if (generation !== legacyGeneration) {
-          return;
-        }
-        messages.push(...messagePage.messages);
-        if (!messagePage.nextCursor) {
-          break;
-        }
-        messageCursor = messagePage.nextCursor;
-      }
-      legacyMessages = sameSession ? [...legacyMessages, ...messages] : messages;
-      legacyLoadedSession = sessionId;
-      legacyRun = nextRun;
-      const events: KeeperEvent[] = [];
-      if (nextRun) {
-        let eventCursor = sameRun ? lastLegacySeq(legacyEvents) : undefined;
-        for (let page = 0; page < maxPages; page += 1) {
-          const eventPage = await keeperEvents(nextRun.id, eventCursor, 100);
-          if (generation !== legacyGeneration) {
-            return;
-          }
-          events.push(...eventPage.events);
-          if (!eventPage.nextCursor) {
-            break;
-          }
-          eventCursor = eventPage.nextCursor;
-        }
-      }
-      legacyEvents = sameRun ? [...legacyEvents, ...events] : events;
-      legacyLoadedRun = nextRun?.id || '';
-    } catch (error_) {
-      if (generation === legacyGeneration) {
-        error = error_ instanceof Error ? error_.message : String(error_);
-      }
-    }
-  }
-
-  async function ensureLegacySession() {
-    if (legacySessionId) {
-      return legacySessionId;
-    }
-    const session = await keeperCreateSession();
-    legacySessions = [session, ...legacySessions];
-    legacySessionId = session.id;
-    legacyLoadedSession = '';
-    legacyLoadedRun = '';
-    familyKeeperStore.setActiveSession(session.id);
-    return session.id;
-  }
-
-  async function submitLegacy() {
-    const content = legacyDraft.trim();
-    if (!content || busy) {
-      return;
-    }
-    busy = true;
-    error = '';
-    const signal = new AbortController().signal;
-    try {
-      const sessionId = await ensureLegacySession();
-      const context = familyKeeperStore.hasContext ? familyKeeperStore.context : undefined;
-      const assetIds = context
-        ? [
-            ...new Set([
-              ...(context.selectedAssetIds || []),
-              ...(context.currentAssetId ? [context.currentAssetId] : []),
-            ]),
-          ]
-        : [];
-      let queued;
-      try {
-        queued = context
-          ? await keeperEnqueueContextualMessage(sessionId, { content, assetIds, context }, signal)
-          : await keeperEnqueueMessage(sessionId, content, signal);
-        if (context) {
-          familyKeeperStore.markContextAccepted();
-        }
-      } catch (error_) {
-        if (!isKeeperContextCapabilityRejection(error_)) {
-          throw error_;
-        }
-        if (assetIds.length === 0 && context && (context.album || context.search)) {
-          pendingLegacy = content;
-          return;
-        }
-        queued = await keeperEnqueueLegacyMessage(
-          sessionId,
-          { content, ...(assetIds.length > 0 && { assetIds }) },
-          signal,
-        );
-        familyKeeperStore.markContextLegacy();
-      }
-      legacyMessages = [...legacyMessages, queued.message];
-      legacyRun = queued.run;
-      legacyLoadedRun = queued.run.id;
-      legacyDraft = '';
-      familyKeeperStore.setDraft('');
-      legacyNotice = context
-        ? 'Sent with the current library context.'
-        : 'Sent. Keeper will keep working if you close this panel.';
-    } catch (error_) {
-      error = error_ instanceof Error ? error_.message : String(error_);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function sendLegacyWithoutContext() {
-    if (!pendingLegacy || busy) {
-      return;
-    }
-    busy = true;
-    const signal = new AbortController().signal;
-    try {
-      const sessionId = await ensureLegacySession();
-      const queued = await keeperEnqueueLegacyMessage(sessionId, { content: pendingLegacy }, signal);
-      legacyMessages = [...legacyMessages, queued.message];
-      legacyRun = queued.run;
-      legacyLoadedRun = queued.run.id;
-      pendingLegacy = '';
-      legacyDraft = '';
-      familyKeeperStore.setDraft('');
-      legacyNotice = 'Sent without album or search context. Keeper will keep working if you close this panel.';
-    } catch (error_) {
-      error = error_ instanceof Error ? error_.message : String(error_);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function legacyTaskAction(action: 'stop' | 'resume') {
-    if (!legacyRun || busy) {
-      return;
-    }
-    busy = true;
-    try {
-      legacyRun = action === 'stop' ? await keeperStop(legacyRun.id) : await keeperResume(legacyRun.id);
-    } catch (error_) {
-      error = error_ instanceof Error ? error_.message : String(error_);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function updateLegacySchedule(enabled: boolean, hour: number) {
-    if (busy) {
-      return;
-    }
-    busy = true;
-    try {
-      legacySchedule = await keeperSetSchedule({ enabled, hour, timeZone: legacySchedule?.time_zone || undefined });
-    } catch (error_) {
-      error = error_ instanceof Error ? error_.message : String(error_);
-    } finally {
-      busy = false;
-    }
-  }
-
   async function load() {
     loading = true;
     error = '';
@@ -697,7 +434,6 @@
       settings = nextStatus;
       applySettings(nextStatus.settings);
       needsConnect = false;
-      legacyMode = false;
       if (!selectedTaskId && tasks[0]) {
         await selectTask(tasks[0].id);
       } else {
@@ -712,16 +448,7 @@
         error = '';
         return;
       }
-      if (isUnsupportedRoutesError(error_)) {
-        // Older workers predate the family activity/task routes. Keep their
-        // existing durable session surface usable until the worker is upgraded.
-        needsConnect = false;
-        legacyMode = true;
-        error = '';
-        void loadLegacy();
-        return;
-      }
-      // Transient worker/network failures keep the structured UI with an error state.
+      // Worker and network failures keep the structured UI with an error state.
       error = error_ instanceof Error ? error_.message : String(error_);
     } finally {
       if (generation === loadGeneration) {
@@ -1000,7 +727,6 @@
         break;
       }
     }
-    legacyDraft = familyKeeperStore.draft;
     if (familyKeeperStore.context.selectedAssetIds?.length || familyKeeperStore.context.currentAssetId) {
       taskForm.scope = 'current_selection';
     } else if (familyKeeperStore.context.album) {
@@ -1009,14 +735,6 @@
     }
     void load();
     const timer = setInterval(() => {
-      if (legacyMode) {
-        // Legacy polling appends newer messages/events without disturbing the
-        // selected session.
-        if (legacySessionId) {
-          void loadLegacyContent(legacySessionId, true);
-        }
-        return;
-      }
       if (tab === 'Tasks' || tab === 'Overview') {
         void load();
       }
@@ -1028,11 +746,11 @@
 <section class="keeper-workspace" aria-label="Keeper" bind:this={root}>
   {#if error}<p class="keeper-feedback keeper-feedback--error" role="alert">{error}</p>{/if}
   {#if notice}<p class="keeper-feedback" role="status">{notice}</p>{/if}
-  {#if loading && !hasLoadedOnce && !needsConnect && !legacyMode}
+  {#if loading && !hasLoadedOnce && !needsConnect}
     <p class="keeper-feedback" role="status">Loading Keeper…</p>
   {/if}
 
-  {#if needsConnect && !legacyMode}
+  {#if needsConnect}
     <section class="keeper-connect" aria-labelledby="keeper-connect-heading">
       <h2 id="keeper-connect-heading">Connect your library</h2>
       <p class="keeper-muted">
@@ -1042,92 +760,6 @@
       <button type="button" class="keeper-button" onclick={() => void connectLibrary()} disabled={busy}>
         Connect library
       </button>
-    </section>
-  {:else if legacyMode}
-    <section class="keeper-legacy" aria-label="Keeper legacy compatibility">
-      <p class="keeper-muted">
-        Your saved Keeper sessions are available while the structured photo workspace is being enabled.
-      </p>
-      <div class="keeper-legacy-grid">
-        <aside aria-label="Keeper sessions">
-          <h3>Sessions</h3>
-          {#each legacySessions as session (session.id)}<button
-              type="button"
-              class:keeper-legacy-selected={legacySessionId === session.id}
-              onclick={() => selectLegacySession(session.id)}>{session.title}</button
-            >{:else}<p class="keeper-muted">No saved sessions yet.</p>{/each}
-        </aside>
-        <div>
-          {#if pendingLegacy}<div class="keeper-feedback" data-testid="keeper-legacy-context-choice">
-              <p>This message is ready to send without its album or search context.</p>
-              <button type="button" onclick={() => (pendingLegacy = '')}>Keep draft</button><button
-                type="button"
-                onclick={() => void sendLegacyWithoutContext()}>Send without context</button
-              >
-            </div>{/if}
-          {#if legacyNotice}<p class="keeper-feedback" role="status">{legacyNotice}</p>{/if}
-          <div class="keeper-legacy-messages" aria-live="polite">
-            {#each legacyMessages as message (message.id)}<p>
-                <strong>{message.role}</strong>
-                {message.content}
-              </p>{:else}<p class="keeper-muted">No messages yet.</p>{/each}
-          </div>
-          <form
-            class="keeper-legacy-compose"
-            onsubmit={(event) => {
-              event.preventDefault();
-              void submitLegacy();
-            }}
-          >
-            <label for="keeper-message">Message Keeper</label><textarea
-              id="keeper-message"
-              bind:value={legacyDraft}
-              disabled={busy}
-              oninput={(event) => familyKeeperStore.setDraft(event.currentTarget.value)}></textarea><button
-              type="submit"
-              disabled={busy || !legacyDraft.trim()}>Send</button
-            >
-          </form>
-          {#if legacyRun}<section class="keeper-legacy-status" aria-label="Keeper task status">
-              <strong>Current work: {legacyRun.status}</strong>{#if legacyRun.blocked_reason === 'quota'}<p>
-                  Keeper is waiting for today’s review limit and will try again.
-                </p>{/if}{#if legacyRun.error}<p role="alert">Keeper could not finish this request.</p>{/if}
-              <p>
-                {#each legacyEvents as event (event.seq)}{event.type === 'run.checkpoint'
-                    ? 'Keeper saved its progress.'
-                    : ''}{/each}
-              </p>
-              <div>
-                {#if ['queued', 'running', 'waiting'].includes(legacyRun.status)}<button
-                    type="button"
-                    onclick={() => void legacyTaskAction('stop')}>Stop</button
-                  >{/if}{#if ['stopped', 'failed', 'waiting'].includes(legacyRun.status)}<button
-                    type="button"
-                    onclick={() => void legacyTaskAction('resume')}>Resume</button
-                  >{/if}
-              </div>
-            </section>{/if}
-          {#if legacySchedule}<div class="keeper-legacy-schedule" role="region" aria-label="Keeper schedule">
-              <label
-                >Enable<input
-                  type="checkbox"
-                  checked={legacySchedule.enabled}
-                  onchange={(event) =>
-                    void updateLegacySchedule(event.currentTarget.checked, legacySchedule?.hour ?? 3)}
-                /></label
-              ><label
-                >Start hour (server local time)<input
-                  type="number"
-                  min="0"
-                  max="23"
-                  value={legacySchedule.hour}
-                  onchange={(event) =>
-                    void updateLegacySchedule(legacySchedule?.enabled ?? false, Number(event.currentTarget.value))}
-                /></label
-              >
-            </div>{/if}
-        </div>
-      </div>
     </section>
   {:else}
     <div class="keeper-toolbar">
@@ -1271,18 +903,14 @@
             {#each activity.slice(0, 8) as item (item.id)}{#if item.kind === 'task'}<button
                   type="button"
                   class="keeper-result-row"
-                  onclick={() => {
-                    selectedTaskId = item.task.id;
-                    setTab('Tasks');
-                    void selectTask(item.task.id);
-                  }}
+                  onclick={() => openTaskDetail(item.task.id)}
                   ><span>{labelForOperation(item.task.operation)}</span><span
                     >{statusLabel(item.task.status)} · {formatDate(item.task.updatedAt)}</span
                   ></button
                 >{:else if item.kind === 'suggestion'}<button
                   type="button"
                   class="keeper-result-row"
-                  onclick={() => openReviewList()}
+                  onclick={() => openSuggestion(item.suggestion.id)}
                   ><span>Photo proposal</span><span>Needs review · {formatDate(item.suggestion.updatedAt)}</span
                   ></button
                 >{:else}<a class="keeper-result-row" href={`/photos/${item.assetId}`}
@@ -2482,89 +2110,6 @@
     font-size: 0.8rem;
   }
 
-  .keeper-legacy-grid {
-    display: grid;
-    grid-template-columns: 12rem 1fr;
-    gap: 1rem;
-  }
-  .keeper-legacy-grid aside {
-    display: grid;
-    align-content: start;
-    gap: 0.3rem;
-  }
-  .keeper-legacy-grid aside button {
-    border: 0;
-    border-radius: 0.4rem;
-    padding: 0.55rem;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    text-align: start;
-  }
-  .keeper-legacy-selected {
-    background: var(--family-sage-wash, color-mix(in srgb, var(--immich-primary) 12%, transparent)) !important;
-  }
-  .keeper-legacy-messages {
-    display: grid;
-    max-height: 16rem;
-    gap: 0.45rem;
-    margin-bottom: 0.7rem;
-    overflow: auto;
-    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
-    border-radius: 0.6rem;
-    padding: 0.65rem;
-    background: var(--family-surface-raised, transparent);
-    font-size: 0.8rem;
-  }
-  .keeper-legacy-messages p {
-    margin: 0;
-  }
-  .keeper-legacy-compose {
-    display: grid;
-    gap: 0.4rem;
-  }
-  .keeper-legacy-compose label {
-    font-size: 0.75rem;
-  }
-  .keeper-legacy-compose textarea {
-    min-height: 4rem;
-    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 20%, transparent));
-    border-radius: 0.5rem;
-    background: transparent;
-    padding: 0.55rem;
-    color: inherit;
-  }
-  .keeper-legacy-compose button,
-  .keeper-legacy-status button,
-  .keeper-feedback button {
-    width: max-content;
-    border: 1px solid var(--family-sage, var(--immich-primary));
-    border-radius: 0.45rem;
-    padding: 0.4rem 0.65rem;
-    background: var(--family-sage, var(--immich-primary));
-    color: #fff;
-    cursor: pointer;
-    font-size: 0.78rem;
-  }
-  .keeper-legacy-status,
-  .keeper-legacy-schedule {
-    display: grid;
-    gap: 0.45rem;
-    margin-top: 0.8rem;
-    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
-    border-radius: 0.6rem;
-    padding: 0.7rem;
-    font-size: 0.8rem;
-  }
-  .keeper-legacy-status p {
-    margin: 0;
-  }
-  .keeper-legacy-schedule label {
-    display: flex;
-    justify-content: space-between;
-    gap: 0.7rem;
-  }
-
   @media (max-width: 1023px) {
     .keeper-preview-row {
       grid-template-columns: 3rem minmax(0, 1fr);
@@ -2618,12 +2163,8 @@
     .keeper-button--quiet,
     .keeper-tabs button,
     .keeper-task-filters button,
-    .keeper-preview-row,
-    .keeper-legacy-grid aside button {
+    .keeper-preview-row {
       min-height: 2.75rem;
-    }
-    .keeper-legacy-grid {
-      grid-template-columns: 1fr;
     }
   }
 </style>

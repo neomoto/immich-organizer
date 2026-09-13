@@ -1,8 +1,4 @@
 import type {
-  ActivityPage,
-  KeeperCard,
-  KeeperContext,
-  KeeperMessageRequest,
   OrganizerTask,
   OrganizerActivityPage,
   KeeperTaskRequest,
@@ -81,85 +77,6 @@ export interface QueuedRun {
   requested: number;
 }
 
-export interface KeeperSession {
-  id: string;
-  owner?: string;
-  title: string;
-  summary: string;
-  summary_seq: string | number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface KeeperMessage {
-  seq: string | number;
-  id: string;
-  session: string;
-  run: string;
-  role: 'user' | 'assistant' | 'tool' | 'system';
-  content: string;
-  message?: Record<string, unknown> & { context?: KeeperContext; cards?: KeeperCard[] };
-  created_at: string;
-}
-
-export interface KeeperRun {
-  id: string;
-  owner?: string;
-  session: string;
-  source: 'chat' | 'schedule' | string;
-  status: 'queued' | 'running' | 'waiting' | 'complete' | 'failed' | 'stopped' | string;
-  prompt: string;
-  asset_ids: string[];
-  options?: Record<string, unknown>;
-  lease_until?: string | null;
-  next_at?: string | null;
-  stop_requested: boolean;
-  slice_turns: number;
-  slice_tool_calls: number;
-  slice_mutations: number;
-  total_turns: number;
-  total_tool_calls: number;
-  total_mutations: number;
-  checkpoint: Record<string, unknown>;
-  context?: KeeperContext;
-  cards?: KeeperCard[];
-  blocked_reason?: string | null;
-  error?: string | null;
-  created_at: string;
-  ended_at?: string | null;
-}
-
-export interface KeeperEvent {
-  seq: string | number;
-  owner?: string;
-  run: string;
-  type: string;
-  data: Record<string, unknown>;
-  created_at: string;
-}
-
-export interface KeeperSchedule {
-  owner?: string;
-  enabled: boolean;
-  hour: number;
-  time_zone: string;
-  next_at?: string | null;
-  last_run_at?: string | null;
-  last_run_id?: string | null;
-  last_error?: string | null;
-  updated_at?: string;
-}
-
-export interface KeeperPage<T> {
-  [key: string]: T[] | string | null;
-  nextCursor: string | null;
-}
-
-export interface KeeperQueuedMessage {
-  run: KeeperRun;
-  message: KeeperMessage;
-}
-
 /** Additive family-library API calls. The corresponding worker routes are
  * intentionally implemented by later backend tasks. */
 export function organizerSearch(body: SearchRequest, signal?: AbortSignal) {
@@ -199,7 +116,7 @@ export function organizerActivity(cursor?: string, limit = 50, signal?: AbortSig
   if (cursor) {
     params.set('cursor', cursor);
   }
-  return organizer<ActivityPage>(`/activity?${params}`, undefined, 'GET', signal);
+  return organizer<OrganizerActivityPage>(`/activity?${params}`, undefined, 'GET', signal);
 }
 
 export function organizerTask(id: string, signal?: AbortSignal) {
@@ -243,32 +160,10 @@ export function organizerTaskStop(id: string, signal?: AbortSignal) {
 
 export function organizerActivityPage(cursor?: string, limit = 50, signal?: AbortSignal) {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) params.set('cursor', cursor);
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
   return organizer<OrganizerActivityPage>(`/activity?${params}`, undefined, 'GET', signal);
-}
-
-export function keeperEnqueueContextualMessage(sessionId: string, body: KeeperMessageRequest, signal?: AbortSignal) {
-  return organizer<KeeperQueuedMessage>(`/keeper/sessions/${sessionId}/messages`, body, 'POST', signal);
-}
-
-/** Send a message using the fields understood by the current worker. Context
- * support is negotiated by the caller so an older worker can keep receiving
- * usable chat without pretending that page context was stored. */
-export function keeperEnqueueLegacyMessage(
-  sessionId: string,
-  body: Pick<KeeperMessageRequest, 'content' | 'assetIds' | 'options'>,
-  signal?: AbortSignal,
-) {
-  return organizer<KeeperQueuedMessage>(
-    `/keeper/sessions/${sessionId}/messages`,
-    {
-      content: body.content,
-      ...(body.assetIds && body.assetIds.length > 0 && { assetIds: body.assetIds }),
-      ...(body.options && { options: body.options }),
-    },
-    'POST',
-    signal,
-  );
 }
 
 export function organizerProviderSettings(signal?: AbortSignal) {
@@ -287,95 +182,6 @@ export function organizerResetProviderSettings(signal?: AbortSignal) {
   return organizer<ProviderSettingsStatus>('/admin/provider/reset', {}, 'POST', signal);
 }
 
-export function keeperSessions(cursor?: string, limit = 50, signal?: AbortSignal) {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {
-    params.set('cursor', cursor);
-  }
-  return organizer<{ sessions: KeeperSession[]; nextCursor: string | null }>(
-    `/keeper/sessions?${params}`,
-    undefined,
-    'GET',
-    signal,
-  );
-}
-
-export function keeperCreateSession(title?: string, signal?: AbortSignal) {
-  return organizer<KeeperSession>('/keeper/sessions', { ...(title && { title }) }, 'POST', signal);
-}
-
-export function keeperMessages(sessionId: string, cursor?: string, limit = 100, signal?: AbortSignal) {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {
-    params.set('cursor', cursor);
-  }
-  return organizer<{ messages: KeeperMessage[]; nextCursor: string | null }>(
-    `/keeper/sessions/${sessionId}/messages?${params}`,
-    undefined,
-    'GET',
-    signal,
-  );
-}
-
-export function keeperEnqueueMessage(sessionId: string, content: string, signal?: AbortSignal) {
-  return organizer<KeeperQueuedMessage>(`/keeper/sessions/${sessionId}/messages`, { content }, 'POST', signal);
-}
-
-export function keeperSessionRuns(sessionId: string, cursor?: string, limit = 50, signal?: AbortSignal) {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {
-    params.set('cursor', cursor);
-  }
-  return organizer<{ runs: KeeperRun[]; nextCursor: string | null }>(
-    `/keeper/sessions/${sessionId}/runs?${params}`,
-    undefined,
-    'GET',
-    signal,
-  );
-}
-
-export function keeperRun(runId: string, signal?: AbortSignal) {
-  return organizer<KeeperRun>(`/keeper/runs/${runId}`, undefined, 'GET', signal);
-}
-
-export function keeperEvents(runId: string, cursor?: string, limit = 100, signal?: AbortSignal) {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (cursor) {
-    params.set('cursor', cursor);
-  }
-  return organizer<{ events: KeeperEvent[]; nextCursor: string | null }>(
-    `/keeper/runs/${runId}/events?${params}`,
-    undefined,
-    'GET',
-    signal,
-  );
-}
-
-export function keeperStop(runId: string, signal?: AbortSignal) {
-  return organizer<KeeperRun>(`/keeper/runs/${runId}/stop`, {}, 'POST', signal);
-}
-
-export function keeperResume(runId: string, signal?: AbortSignal) {
-  return organizer<KeeperRun>(`/keeper/runs/${runId}/resume`, {}, 'POST', signal);
-}
-
-export function keeperSchedule(signal?: AbortSignal) {
-  return organizer<KeeperSchedule>('/keeper/schedule', undefined, 'GET', signal);
-}
-
-export function keeperSetSchedule(
-  body: Partial<Pick<KeeperSchedule, 'enabled' | 'hour' | 'time_zone'>> & { timeZone?: string },
-  signal?: AbortSignal,
-) {
-  const { time_zone: _timeZone, ...rest } = body;
-  return organizer<KeeperSchedule>(
-    '/keeper/schedule',
-    { ...rest, ...(body.timeZone && { timeZone: body.timeZone }), ...(_timeZone && { time_zone: _timeZone }) },
-    'PUT',
-    signal,
-  );
-}
-
 export class OrganizerRequestError extends Error {
   constructor(
     message: string,
@@ -384,20 +190,6 @@ export class OrganizerRequestError extends Error {
     super(message);
     this.name = 'OrganizerRequestError';
   }
-}
-
-export function isKeeperContextCapabilityRejection(error: unknown): error is OrganizerRequestError {
-  if (!(error instanceof OrganizerRequestError) || ![400, 422].includes(error.status)) {
-    return false;
-  }
-  const message = error.message.toLowerCase();
-  return (
-    message.includes('invalid keeper message') ||
-    message.includes('unsupported keeper context') ||
-    message.includes('unknown keeper context') ||
-    message.includes('unknown field context') ||
-    (message.includes('context') && (message.includes('unsupported') || message.includes('unknown')))
-  );
 }
 
 function parseErrorPayload(value: unknown, depth = 0): string | undefined {

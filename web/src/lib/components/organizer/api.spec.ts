@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isKeeperContextCapabilityRejection, organizer, OrganizerRequestError } from './api';
+import { organizer, OrganizerRequestError } from './api';
 
 describe('organizer request errors', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('unwraps a nested native bridge message for legacy Keeper capability detection', async () => {
+  it('unwraps a nested native bridge error message', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(
@@ -20,25 +20,16 @@ describe('organizer request errors', () => {
       ),
     );
 
-    const error = await organizer('/keeper/sessions/session/messages', {
-      content: 'hello',
-      context: { search: { query: 'beach' } },
-    }).catch((error_: unknown) => error_);
+    const error = await organizer('/tasks', { example: true }).catch((error_: unknown) => error_);
     expect(error).toBeInstanceOf(OrganizerRequestError);
     expect(error).toMatchObject({ status: 400, message: 'Invalid keeper message' });
-    expect(isKeeperContextCapabilityRejection(error)).toBe(true);
   });
 
-  it('does not classify an unrelated 400 as a legacy context capability rejection', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(Response.json({ message: 'Invalid keeper assets' }, { status: 400 })),
-    );
+  it('falls back to a status summary when the body carries no error text', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({}, { status: 503 })));
 
-    const error = await organizer('/keeper/sessions/session/messages', { content: 'hello' }).catch(
-      (error_: unknown) => error_,
-    );
+    const error = await organizer('/status').catch((error_: unknown) => error_);
     expect(error).toBeInstanceOf(OrganizerRequestError);
-    expect(isKeeperContextCapabilityRejection(error)).toBe(false);
+    expect(error).toMatchObject({ status: 503, message: 'Organizer worker is not configured.' });
   });
 });

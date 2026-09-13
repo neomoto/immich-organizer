@@ -261,22 +261,13 @@ export interface TaskAssetsPage extends OrganizerPage<TaskAssetMembership> {
   counts: TaskCounts;
 }
 
-export interface OrganizerActivityPage extends OrganizerPage<ActivityItem> {}
-
-export type ActivityPage = OrganizerPage<ActivityItem>;
+export type OrganizerActivityPage = OrganizerPage<ActivityItem>;
 
 export interface KeeperContext {
   currentAssetId?: string;
   selectedAssetIds?: string[];
   album?: { id: string; title?: string };
   search?: { searchId?: string; query?: string; filters?: SearchFilters };
-}
-
-export interface KeeperMessageRequest {
-  content: string;
-  assetIds?: string[];
-  context?: KeeperContext;
-  options?: Record<string, unknown>;
 }
 
 export interface PhotoGroupCard {

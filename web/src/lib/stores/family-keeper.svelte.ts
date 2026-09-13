@@ -1,33 +1,7 @@
 import { untrack } from 'svelte';
-import { browser } from '$app/environment';
 import type { KeeperContext } from '$lib/components/organizer/contracts';
 import { authManager } from '$lib/managers/auth-manager.svelte';
 import { eventManager } from '$lib/managers/event-manager.svelte';
-
-export type KeeperContextDelivery = 'unknown' | 'accepted' | 'legacy';
-
-const storageKey = (ownerId: string, field: 'session' | 'draft') => `family-keeper:${ownerId}:${field}`;
-
-const readStorage = (ownerId: string | undefined, field: 'session' | 'draft') => {
-  if (!browser || !ownerId) {
-    return '';
-  }
-  try {
-    return localStorage.getItem(storageKey(ownerId, field)) ?? '';
-  } catch {
-    return '';
-  }
-};
-
-const writeStorage = (ownerId: string | undefined, field: 'session' | 'draft', value: string) => {
-  if (browser && ownerId) {
-    try {
-      localStorage.setItem(storageKey(ownerId, field), value);
-    } catch {
-      // Keep the in-memory state usable when storage is blocked or full.
-    }
-  }
-};
 
 const copyContext = (context: KeeperContext = {}): KeeperContext => ({
   ...(context.currentAssetId && { currentAssetId: context.currentAssetId }),
@@ -42,11 +16,11 @@ const copyContext = (context: KeeperContext = {}): KeeperContext => ({
   }),
 });
 
+/** Library context the Keeper workspace consumes: the current photo, an open
+ * selection, an album, or an active search. Written by the photos, albums,
+ * search, and user-layout routes; read by the Keeper task composer. */
 class FamilyKeeperStore {
-  activeSessionId = $state('');
-  draft = $state('');
   context = $state<KeeperContext>({});
-  contextDelivery = $state<KeeperContextDelivery>('unknown');
   ownerRevision = $state(0);
   #ownerId = $state<string | undefined>();
 
@@ -54,10 +28,7 @@ class FamilyKeeperStore {
     eventManager.on({
       AuthUserLoaded: (user) => this.switchOwner(user.id),
       AuthLogout: () => {
-        this.activeSessionId = '';
-        this.draft = '';
         this.context = {};
-        this.contextDelivery = 'unknown';
         this.#ownerId = undefined;
         this.ownerRevision += 1;
       },
@@ -67,30 +38,12 @@ class FamilyKeeperStore {
     }
   }
 
-  get hasContext() {
-    return Object.keys(this.context).length > 0;
-  }
-
-  setActiveSession(sessionId: string) {
-    this.activeSessionId = sessionId;
-    writeStorage(this.#ownerId, 'session', sessionId);
-  }
-
-  setDraft(value: string) {
-    this.draft = value;
-    writeStorage(this.#ownerId, 'draft', value);
-  }
-
   private switchOwner(ownerId: string) {
     if (!ownerId || ownerId === this.#ownerId) {
       return;
     }
-    const ownerChanged = !!this.#ownerId;
     this.#ownerId = ownerId;
-    this.activeSessionId = readStorage(ownerId, 'session');
-    this.draft = readStorage(ownerId, 'draft');
     this.context = {};
-    this.contextDelivery = 'unknown';
     this.ownerRevision += 1;
   }
 
@@ -129,15 +82,6 @@ class FamilyKeeperStore {
       }
     }
     this.context = next;
-    this.contextDelivery = 'unknown';
-  }
-
-  markContextAccepted() {
-    this.contextDelivery = 'accepted';
-  }
-
-  markContextLegacy() {
-    this.contextDelivery = 'legacy';
   }
 }
 
