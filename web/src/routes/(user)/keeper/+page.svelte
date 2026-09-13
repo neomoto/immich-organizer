@@ -13,5 +13,14 @@
 </UserPageLayout>
 
 <style>
-  .keeper-page { max-width: 76rem; margin: 0 auto; padding: 1.25rem; }
+  .keeper-page {
+    max-width: 76rem;
+    margin: 0 auto;
+    padding: 1.5rem;
+  }
+  @media (max-width: 767px) {
+    .keeper-page {
+      padding: 0.75rem;
+    }
+  }
 </style>
