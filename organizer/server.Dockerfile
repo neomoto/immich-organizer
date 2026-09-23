@@ -1,6 +1,6 @@
 # Application dependencies and native tools are unchanged from this exact base.
 # Compile server/dist and web/build from the same commit before building this image.
-FROM ghcr.io/immich-app/immich-server:v3.2.0@sha256:ae13784ffcfcce8f4178113eb6661602a1fd1912f3d539880b8ac0dd95fc8ac2
+FROM ghcr.io/immich-app/immich-server:v3.2.2@sha256:79cc1623323d5894922686d8743b4780181428f98eecbfb58ce12c41ef02d1ea
 COPY server/dist /usr/src/app/server/dist
 COPY web/build /build/www
 ARG SOURCE_COMMIT

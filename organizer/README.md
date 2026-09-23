@@ -41,7 +41,7 @@ Video timestamps are approximate. Web corroboration currently uses Wikipedia onl
 
 ## Install for a pilot
 
-1. Prepare a separate Immich v3.2.0 deployment using its standard release Compose file.
+1. Prepare a separate Immich v3.2.2 deployment using its standard release Compose file.
 2. Add `organizer/compose.yaml` as a Compose override. Use a released organizer server
    image and matching worker version, or build both images from the same commit.
    Release jobs also attach Linux amd64 `organizer-image-server.tar.gz` and
@@ -280,7 +280,7 @@ CI supplies PostgreSQL and runs them. Install FFmpeg before the worker tests.
 The runtime deployment binds only to `127.0.0.1:18283` and uses synthetic credentials and fixtures.
 Only synthetic fixtures belong in the public repo.
 
-The server image overlays compiled server and web files on the pinned upstream v3.2.0 image.
+The server image overlays compiled server and web files on the pinned upstream v3.2.2 image.
 It retains upstream runtime dependencies and native tools. Rebuild both artifacts from the same commit before the image build.
 This packaging method requires compatible dependencies. A dependency change requires another runtime compatibility check.
 
