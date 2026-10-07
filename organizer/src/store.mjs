@@ -274,6 +274,32 @@ export async function connect(url, migrationAttempt = 0) {
   )`;
   await sql`INSERT INTO organizer_schema(version) VALUES(6) ON CONFLICT DO NOTHING`;
   }
+  const embeddingMigrationNeeded = !(await sql`SELECT version FROM organizer_schema WHERE version=7`).length;
+  if (embeddingMigrationNeeded) {
+  // Image embeddings run on the NAS embedding server, outside the paid
+  // provider quota, so they own a small durable queue instead of reusing the
+  // analysis assets queue. Rows are keyed by model: switching
+  // EMBEDDING_MODEL re-embeds the library while old rows are pruned.
+  await sql`CREATE TABLE IF NOT EXISTS asset_embeddings (
+    owner uuid NOT NULL,
+    asset uuid NOT NULL,
+    model text NOT NULL,
+    status text NOT NULL DEFAULT 'pending',
+    attempts int NOT NULL DEFAULT 0,
+    error text,
+    next_at timestamptz NOT NULL DEFAULT now(),
+    lease_until timestamptz,
+    lease_token uuid,
+    dims int NOT NULL,
+    revision bigint NOT NULL DEFAULT 0,
+    vector jsonb,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(owner, asset, model),
+    FOREIGN KEY(owner, asset) REFERENCES assets(owner, id) ON DELETE CASCADE
+  )`;
+  await sql`CREATE INDEX IF NOT EXISTS asset_embeddings_claim_idx ON asset_embeddings(status, next_at)`;
+  await sql`INSERT INTO organizer_schema(version) VALUES(7) ON CONFLICT DO NOTHING`;
+  }
   // Task leases and revisit bookkeeping postdate schema version 6; existing
   // databases get the same additive columns on every idempotent connect.
   await sql`ALTER TABLE organizer_tasks ADD COLUMN IF NOT EXISTS lease_token uuid`;
@@ -307,6 +333,76 @@ export async function reconcileHiddenAssets(sql) {
   )
   SELECT count(*)::int AS count FROM removed`;
   return Number(result?.count || 0);
+}
+
+/** Queue every enabled owner's analyzed asset for the current embedding
+ * model. Rows for other models are pruned so a model change cannot grow the
+ * table forever; analyzed-but-revised assets return to the queue. */
+export async function enqueueEmbeddings(sql, model, dims) {
+  return sql.begin(async (tx) => {
+    await tx`DELETE FROM asset_embeddings WHERE model <> ${model}`;
+    const inserted = await tx`
+      INSERT INTO asset_embeddings(owner, asset, model, status, dims, revision)
+      SELECT a.owner, a.id, ${model}, 'pending', ${dims}, 0
+      FROM assets a JOIN owners o ON o.id = a.owner
+      WHERE coalesce((o.settings->>'enabled')::boolean, false) AND a.status = 'analyzed'
+      ON CONFLICT(owner, asset, model) DO NOTHING
+      RETURNING 1`;
+    const refreshed = await tx`
+      UPDATE asset_embeddings e SET status = 'pending', vector = NULL, error = NULL, updated_at = now()
+      FROM assets a
+      WHERE e.owner = a.owner AND e.asset = a.id AND e.model = ${model}
+        AND e.status = 'done' AND e.revision < a.revision
+      RETURNING 1`;
+    const revived = await tx`
+      UPDATE asset_embeddings e SET status = 'pending', attempts = 0, error = NULL, updated_at = now()
+      WHERE e.model = ${model} AND e.status = 'failed' AND e.next_at <= now()
+      RETURNING 1`;
+    return { queued: inserted.length, refreshed: refreshed.length, revived: revived.length };
+  });
+}
+/** Claim one due embedding row for this worker (replica-safe via SKIP LOCKED). */
+export async function claimEmbedding(sql, model) {
+  const leaseToken = randomUUID();
+  const [row] = await sql`
+    WITH candidate AS (
+      SELECT e.owner, e.asset FROM asset_embeddings e
+      WHERE e.model = ${model}
+        AND ((e.status IN ('pending', 'retry') AND e.next_at <= now())
+          OR (e.status = 'running' AND e.lease_until < now()))
+      ORDER BY e.next_at FOR UPDATE OF e SKIP LOCKED LIMIT 1
+    )
+    UPDATE asset_embeddings AS target
+    SET status = 'running', lease_token = ${leaseToken}, lease_until = now() + interval '10 minutes'
+    FROM candidate
+    WHERE target.owner = candidate.owner AND target.asset = candidate.asset AND target.model = ${model}
+    RETURNING target.owner AS owner, target.asset AS asset, target.attempts AS attempts, ${leaseToken}::uuid AS "leaseToken"`;
+  return row || null;
+}
+
+export async function completeEmbedding(sql, { owner, asset, model, dims, vector, leaseToken }) {
+  const rows = await sql`
+    UPDATE asset_embeddings e
+    SET status = 'done', vector = ${sql.json(vector)}, dims = ${dims}, error = NULL,
+      lease_until = NULL, lease_token = NULL, attempts = 0,
+      revision = coalesce((SELECT a.revision FROM assets a WHERE a.owner = e.owner AND a.id = e.asset), e.revision),
+      updated_at = now()
+    WHERE e.owner = ${owner} AND e.asset = ${asset} AND e.model = ${model} AND e.lease_token = ${leaseToken}
+    RETURNING 1`;
+  return rows.length > 0;
+}
+
+export async function failEmbedding(sql, { owner, asset, model, leaseToken, error, permanent = false }) {
+  const rows = await sql`
+    UPDATE asset_embeddings e
+    SET status = CASE WHEN ${permanent} OR e.attempts + 1 >= 3 THEN 'failed' ELSE 'retry' END,
+      attempts = e.attempts + 1,
+      error = ${String(error).slice(0, 300)},
+      lease_until = NULL, lease_token = NULL,
+      next_at = now() + (CASE WHEN ${permanent} OR e.attempts + 1 >= 3 THEN interval '1 hour' ELSE interval '30 seconds' END)
+    WHERE e.owner = ${owner} AND e.asset = ${asset} AND e.model = ${model} AND e.lease_token = ${leaseToken}
+    RETURNING status`;
+  return rows[0]?.status || null;
 }
 
 export async function claimRun(sql, ownerId = null) {

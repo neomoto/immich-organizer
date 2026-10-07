@@ -20,7 +20,11 @@ services:
       VISION_BASE_URL: ${VISION_BASE_URL:-https://api.z.ai/api/paas/v4}
       VISION_MODEL: ${VISION_MODEL:-glm-5v-turbo}
       VISION_API_KEY: ${VISION_API_KEY:-}
-      Z_AI_MCP_COMMAND: ${Z_AI_MCP_COMMAND:-zai-mcp-server}
+      # Optional local semantic search (EmbeddingGemma 2 on a llama-server).
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-embeddinggemma-2}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-256}
+      EMBEDDING_MIN_SIMILARITY: ${EMBEDDING_MIN_SIMILARITY:-}
       TZ: ${TZ:-UTC}
     depends_on:
       organizer-db:

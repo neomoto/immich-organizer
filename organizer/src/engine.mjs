@@ -16,6 +16,8 @@ import {
   withinPermittedHours,
 } from "./policy.mjs";
 import { analyze, lookupPlace, PROMPT, PROMPT_VERSION } from "./vision.mjs";
+import { embedImage } from "./embedding.mjs";
+import { claimEmbedding, completeEmbedding, failEmbedding } from "./store.mjs";
 import { withProviderCall } from "./keeper/provider.mjs";
 const exec = promisify(execFile);
 
@@ -462,6 +464,61 @@ export class Engine {
         error=${e.cmd ? "Media conversion failed" : String(e.message).slice(0, 300)},lease_until=NULL,
         next_at=now()+${(e.quota ? 3600 : Math.min(3600, 30 * 2 ** attempts)) + " seconds"}::interval
         WHERE owner=${row.owner} AND id=${row.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
+    }
+    return true;
+  }
+
+  /** Process one queued image embedding on the local embedding server. This
+   * runs outside the paid provider quota: no model lease is taken, but the
+   * asset and its preview are rechecked natively so hidden or removed media
+   * cannot be embedded by a stale queue row. */
+  async embeddingWork() {
+    const config = this.config.embedding;
+    if (!config) return false;
+    const claimed = await claimEmbedding(this.sql, config.model);
+    if (!claimed) return false;
+    const { owner: ownerId, asset: assetId, leaseToken } = claimed;
+    try {
+      const o = await this.owner(ownerId);
+      await this.asset(o, assetId);
+      const preview = await this.api(o, `/assets/${assetId}/thumbnail?size=preview`, null, "GET", true);
+      if (preview.bytes.length > 16 * 1024 * 1024) throw Error("Preview exceeds embedding bound");
+      // Immich serves many previews as WebP, which the embedding server's
+      // image decoder rejects. Transcode every preview to JPEG first; the
+      // worker image already ships ffmpeg for the analysis pipeline.
+      const directory = await mkdtemp(join(this.config.tempRoot || tmpdir(), "organizer-embed-"));
+      let jpeg;
+      try {
+        const input = join(directory, "input");
+        await writeFile(input, preview.bytes);
+        const output = join(directory, "preview.jpg");
+        await exec("ffmpeg", ["-v", "error", "-i", input, "-vf", "scale=768:-2", "-frames:v", "1", "-f", "image2", output], { timeout: 60000 });
+        jpeg = await readFile(output);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+      const vector = await embedImage(
+        { ...config, timeoutMs: 120_000 },
+        `data:image/jpeg;base64,${jpeg.toString("base64")}`,
+      );
+      await completeEmbedding(this.sql, {
+        owner: ownerId,
+        asset: assetId,
+        model: config.model,
+        dims: vector.length,
+        vector,
+        leaseToken,
+      });
+    } catch (error_) {
+      const permanent = /Asset is outside the enabled library|thumbnail.*HTTP 4|HTTP 40[134]/.test(error_.message);
+      await failEmbedding(this.sql, {
+        owner: ownerId,
+        asset: assetId,
+        model: config.model,
+        leaseToken,
+        error: error_.message,
+        permanent,
+      }).catch(() => {});
     }
     return true;
   }

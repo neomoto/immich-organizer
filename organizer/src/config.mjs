@@ -1,3 +1,5 @@
+import { loadEmbeddingConfig } from "./embedding.mjs";
+
 export const AI_PROVIDER_DIRECT = "direct";
 export const AI_PROVIDER_ZAI_CODING_PLAN = "zai-coding-plan";
 export const DEFAULT_CODING_PLAN_BASE = "https://api.z.ai/api/coding/paas/v4";
@@ -37,7 +39,8 @@ export function loadConfig(env = process.env) {
   const keySource = mode === AI_PROVIDER_ZAI_CODING_PLAN
     ? value(env, "Z_AI_API_KEY") ? "Z_AI_API_KEY" : key ? "VISION_API_KEY_ALIAS" : "missing"
     : value(env, "VISION_API_KEY") ? "VISION_API_KEY" : key ? "Z_AI_API_KEY_ALIAS" : "missing";
-  const state = { textFailure: null, visionFailure: null };
+  const state = { textFailure: null, visionFailure: null, embeddingFailure: null };
+  const embedding = loadEmbeddingConfig(env);
   const keeper = mode === AI_PROVIDER_ZAI_CODING_PLAN
     ? {
         mode,
@@ -68,6 +71,7 @@ export function loadConfig(env = process.env) {
     timeZone: value(env, "TZ") || "UTC",
     keeper,
     vision,
+    embedding,
     visionMcp: {
       command: value(env, "Z_AI_MCP_COMMAND") || "zai-mcp-server",
       cwd: value(env, "Z_AI_MCP_CWD") || process.cwd(),
@@ -101,6 +105,13 @@ export function loadConfig(env = process.env) {
           failure: state.visionFailure || (!configured
             ? mode === AI_PROVIDER_ZAI_CODING_PLAN ? "Vision MCP key is missing" : "Direct vision provider key is missing"
             : null),
+        },
+        embedding: {
+          configured: !!embedding,
+          model: embedding?.model || null,
+          dims: embedding?.dim || null,
+          endpoint: embedding?.base || null,
+          failure: embedding ? state.embeddingFailure || null : "Embedding provider is not configured",
         },
       };
     },

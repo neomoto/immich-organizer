@@ -6,10 +6,12 @@ import {
   parseSearchRequest,
 } from "./contracts.mjs";
 import { createProvider } from "./keeper/provider.mjs";
+import { cosine, embedText, SEARCH_QUERY_PREFIX } from "./embedding.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_NATIVE_PAGES = 100_000;
 const SEARCH_TIMEOUT_MS = 5_000;
+const SEMANTIC_AUTHORIZE_LIMIT = 24;
 const MAX_SNAPSHOTS = 32;
 const SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SEARCH_STOP_WORDS = new Set([
@@ -333,6 +335,16 @@ function sameSortKey(a, b) {
     a?.assetId === b?.assetId;
 }
 
+/** Map an embedding cosine similarity into the candidate score scale used by
+ * the other evidence sources. A match at the admission threshold starts just
+ * below the organizer evidence band; strong matches approach the top. */
+function semanticScore(similarity, minSimilarity) {
+  const ceiling = Math.min(0.85, minSimilarity + 0.36);
+  const span = ceiling - minSimilarity;
+  const scaled = span > 0 ? (similarity - minSimilarity) / span : 1;
+  return Math.min(0.999999, Math.max(0.000001, 0.55 + 0.4 * Math.min(1, Math.max(0, scaled))));
+}
+
 export function encodeSearchCursor({ searchId, identity, position, candidate }) {
   const key = candidateSortKey(candidate);
   const payload = JSON.stringify({ v: 1, s: searchId, n: identity, p: position, k: key });
@@ -531,7 +543,7 @@ export class SearchService {
     return nativeMatchesFilters(asset, filters, { ignoreNativeFacets: !!(filters.albumIds?.length || filters.personIds?.length || filters.tagIds?.length) }) && asset.ownerId === owner.id ? asset : null;
   }
 
-  async buildCandidates(owner, query, filters, native, cachedRows) {
+  async buildCandidates(owner, query, filters, native, cachedRows, semantic = null) {
     const queryTokens = tokens(query, filters);
     const byId = new Map();
     const addNative = (value, source, index) => {
@@ -599,17 +611,65 @@ export class SearchService {
       existing.matchedBy = [...new Set([...(existing.matchedBy || []), "organizer"])];
       existing.cacheMatch = true;
     }
-    return [...byId.values()].filter((candidate) => candidate.nativeMatch || candidate.cacheMatch).sort(compareCandidates).map((candidate) => ({
+    // Local on-device embeddings add one more evidence source: image vectors
+    // from the NAS embedding server. Like cached rows they can only promote an
+    // owner's own candidates, and semantic-only hits are admitted through the
+    // same live native authorization as cache-only rows.
+    if (semantic?.queryVector) {
+      const scored = semantic.rows
+        .map((row) => ({ id: row.id, similarity: cosine(semantic.queryVector, row.vector) }))
+        .filter((item) => item.similarity >= semantic.minSimilarity)
+        .sort((a, b) => b.similarity - a.similarity);
+      let authorized = 0;
+      for (const item of scored) {
+        const score = semanticScore(item.similarity, semantic.minSimilarity);
+        const existing = byId.get(item.id);
+        if (existing) {
+          if (existing.ownerId !== owner.id) continue;
+          existing.score = Math.min(0.999999, Math.max(existing.score, score));
+          existing.matchedBy = [...new Set([...(existing.matchedBy || []), "semantic"])];
+          existing.semanticMatch = true;
+          continue;
+        }
+        if (authorized >= SEMANTIC_AUTHORIZE_LIMIT) break;
+        authorized++;
+        let nativeAsset;
+        try { nativeAsset = await this.authorizeCachedCandidate(owner, item.id, filters); } catch { continue; }
+        if (!nativeAsset) continue;
+        byId.set(item.id, {
+          assetId: item.id,
+          score,
+          captureAt: timestamp(nativeAsset, ["fileCreatedAt", "localDateTime"]),
+          createdAt: timestamp(nativeAsset, ["createdAt"]),
+          matchedBy: ["semantic"],
+          ownerId: nativeAsset.ownerId,
+          nativeMatch: false,
+          semanticMatch: true,
+        });
+      }
+    }
+    return [...byId.values()].filter((candidate) => candidate.nativeMatch || candidate.cacheMatch || candidate.semanticMatch).sort(compareCandidates).map((candidate) => ({
       ...candidate,
       matchedBy: [...new Set(candidate.matchedBy)].sort(),
     }));
   }
 
-  async createSnapshot(owner, request, interpretation, native) {
+  async createSnapshot(owner, request, interpretation, native, semantic = null) {
     const cachedRows = await this.sql`
       SELECT id,owner,checksum,snapshot,provenance,result,revision
       FROM assets WHERE owner=${owner.id}`;
-    const candidates = await this.buildCandidates(owner, request.query, interpretation.filters, native, cachedRows);
+    let semanticInput = null;
+    if (semantic?.queryVector && this.config.embedding) {
+      const rows = await this.sql`
+        SELECT asset AS id, vector FROM asset_embeddings
+        WHERE owner=${owner.id} AND model=${this.config.embedding.model}
+          AND status='done' AND vector IS NOT NULL`;
+      const valid = rows.filter((row) => Array.isArray(row.vector));
+      if (valid.length) {
+        semanticInput = { queryVector: semantic.queryVector, rows: valid, minSimilarity: this.config.embedding.minSimilarity };
+      }
+    }
+    const candidates = await this.buildCandidates(owner, request.query, interpretation.filters, native, cachedRows, semanticInput);
     const id = randomUUID();
     const identity = normalizedSearchIdentity(request.query, interpretation.filters);
     const persistedInterpretation = {
@@ -772,8 +832,25 @@ export class SearchService {
     const interpretation = interpretProvider
       ? await this.interpret(owner, request.query, explicitFilters)
       : { ...deterministicInterpretation(request.query, explicitFilters), provider: "fallback", fallback: true };
+    let semantic = null;
+    const embeddingConfig = this.config.embedding;
+    if (embeddingConfig && request.query.trim()) {
+      try {
+        semantic = {
+          queryVector: await embedText(
+            { ...embeddingConfig, timeoutMs: SEARCH_TIMEOUT_MS },
+            SEARCH_QUERY_PREFIX + request.query.trim(),
+          ),
+        };
+        if (this.config.providerState) this.config.providerState.embeddingFailure = null;
+      } catch {
+        // Search must not fail when only the local embedding server is down;
+        // the other evidence sources still answer.
+        if (this.config.providerState) this.config.providerState.embeddingFailure = "Query embedding unavailable";
+      }
+    }
     const native = await this.nativeSearch(owner, request.query, interpretation.filters);
-    snapshot = await this.createSnapshot(owner, request, interpretation, native);
+    snapshot = await this.createSnapshot(owner, request, interpretation, native, semantic);
     return this.page(owner, snapshot, { ...request, searchId: snapshot.id, cursor: null });
   }
 }

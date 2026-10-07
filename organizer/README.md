@@ -17,6 +17,9 @@ and a separate PostgreSQL database. There is no additional user-facing port or l
 - A shared-admin Z.AI Coding Plan mode. Keeper text uses `glm-5.3` at the Coding
   Plan endpoint; vision uses the bundled `@z_ai/mcp-server` 0.1.5 over stdio.
 - Pilot mode does not apply metadata changes or discover the whole archive automatically.
+- Optional on-device multimodal embeddings: a NAS llama-server running EmbeddingGemma 2
+  embeds analyzed photo previews into 256-dim vectors (Matryoshka-truncated) so whole-library
+  search and Keeper's `search_photos` rank by local semantic similarity without paid calls.
 
 The code requires live validation with the configured vision endpoint and a separate
 Immich deployment before use on an irreplaceable archive. A passing filesystem check
@@ -106,6 +109,33 @@ fields. Its bounded temporary media directory was removed after the call.
 
 This is a synthetic-logo provider smoke only. It does not validate private-photo quality,
 the authorized 200-asset pilot, or a production deployment.
+
+## On-device embeddings (optional)
+
+Set `EMBEDDING_API_BASE` to an OpenAI-compatible embedding server (for example a
+llama-server container with `embeddinggemma-2-Q8_0.gguf`, its `mmproj`, `--embeddings`,
+and `--pooling mean`) to enable local semantic search. `EMBEDDING_MODEL` labels the
+vector space (default `embeddinggemma-2`), `EMBEDDING_DIM` must be one of 128/256/512/768
+(default 256; vectors are truncated and re-normalized client-side), and
+`EMBEDDING_MIN_SIMILARITY` tunes admission (default 0.62). No key is required for a
+local llama-server; `EMBEDDING_API_KEY` exists for authenticated endpoints.
+
+Analyzed assets of enabled owners are enqueued into the `asset_embeddings` table and
+embedded one preview per worker tick outside the paid provider quota. Re-analyzed assets
+return to the queue; switching `EMBEDDING_MODEL` prunes old vectors and re-embeds.
+Queries are prefixed with EmbeddingGemma's asymmetric retrieval instruction, embedded
+through the same server, and merged as a `semantic` evidence source: they can boost an
+owner's existing candidates or admit semantic-only hits after the same live native
+authorization used by cached evidence (bounded to 24 native checks per search). A failed
+embedding server degrades search to the previous evidence sources; provider status
+reports the embedding endpoint and failure separately.
+
+Measured on the DXP2800 N100 (llama-server with `-t 3`, previews scaled to
+768 px before embedding): a text query embeds in ~0.5 s, one image preview in
+~15–35 s, so a pilot backfill proceeds at roughly three photos per minute while
+searches stay interactive. The first request after an idle period can pay a
+~25 s warmup; the search path treats that as a degraded (non-semantic) query,
+not an error.
 
 Keeper is intentionally a small extensible harness, not a general-purpose shell agent.
 Only code-registered photo tools can run. Keeper sends bounded owner-authorized previews

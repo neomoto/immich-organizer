@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { timingSafeEqual, randomUUID } from "node:crypto";
-import { connect, secretBox, claimRun, completeRun, scheduleCatchup, reconcileHiddenAssets } from "./store.mjs";
+import { connect, secretBox, claimRun, completeRun, scheduleCatchup, reconcileHiddenAssets, enqueueEmbeddings } from "./store.mjs";
 import { DEFAULTS, validDay } from "./policy.mjs";
 import { Engine } from "./engine.mjs";
 import { loadConfig } from "./config.mjs";
@@ -75,6 +75,7 @@ const engine = new Engine(sql, box, {
   timeZone: aiConfig.timeZone,
   aiProvider: aiConfig.mode,
   vision: aiConfig.vision,
+  embedding: aiConfig.embedding,
   keeper: aiConfig.keeper,
   visionMcpProvider: visionMcpProviderFor(aiConfig),
   providerState: aiConfig.providerState,
@@ -734,11 +735,36 @@ async function familyTaskLoop() {
   }
 }
 const familyTasks = familyTaskLoop();
+// Local embeddings run outside the paid provider quota: the backlog is
+// refreshed periodically and one worker claim embeds one preview per tick.
+let embeddingCatchup = null;
+if (aiConfig.embedding) {
+  void enqueueEmbeddings(sql, aiConfig.embedding.model, aiConfig.embedding.dim)
+    .catch(() => console.error("Initial embedding backlog refresh failed"));
+  embeddingCatchup = setInterval(async () => {
+    try {
+      await enqueueEmbeddings(sql, aiConfig.embedding.model, aiConfig.embedding.dim);
+    } catch {
+      console.error("Embedding backlog refresh failed");
+    }
+  }, 600_000);
+  const embeddingLoop = async () => {
+    while (!engine.stopping) {
+      try {
+        if (!(await engine.embeddingWork())) await sleep(2000);
+      } catch {
+        await sleep(10000);
+      }
+    }
+  };
+  workers.push(embeddingLoop());
+}
 process.on("SIGTERM", async () => {
   engine.stopping = true;
   keeper.stopping = true;
   keeperScheduler.stop();
   clearInterval(catchup);
+  clearInterval(embeddingCatchup);
   server.close();
   await Promise.all([...workers, keeperWorker, familyTasks]);
   await sql.end();
