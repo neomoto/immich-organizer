@@ -9,18 +9,6 @@ import { createVisionMcpProvider } from "./keeper/mcp.mjs";
 import { KeeperHarness, recoverKeeperLeases } from "./keeper/harness.mjs";
 import { ToolRegistry } from "./keeper/registry.mjs";
 import { SearchError, SearchService } from "./search.mjs";
-import {
-  createSession,
-  enqueueMessage,
-  getRun,
-  getSession,
-  getSessionMessages,
-  getRunEvents,
-  listRuns,
-  listSessions,
-  requestStop,
-  resumeRun,
-} from "./keeper/session.mjs";
 import { getSchedule, KeeperScheduler, setSchedule } from "./keeper/scheduler.mjs";
 import {
   activity as familyActivity,
@@ -82,9 +70,8 @@ const engine = new Engine(sql, box, {
 });
 const searchService = new SearchService({ sql, engine, config: aiConfig });
 // Keeper receives an explicit registry.  The optional tools module is loaded
-// only when present so the backend remains useful for chat/scheduling while a
-// deployment rolls out a matching tools image. No general shell/filesystem
-// fallback exists.
+// only when present so scheduled housekeeping still runs while a deployment
+// rolls out a matching tools image. No general shell/filesystem fallback exists.
 let keeperRegistry = new ToolRegistry();
 try {
   const toolModule = await import("./keeper/tools.mjs");
@@ -97,8 +84,7 @@ try {
   else if (candidate) keeperRegistry = new ToolRegistry(candidate);
 } catch {
   // The optional module is not a permission bypass: an empty registry simply
-  // means that the model can hold a persistent conversation until tools are
-  // installed.
+  // means runs proceed without acting until tools are installed.
 }
 const keeper = new KeeperHarness({
   sql,
@@ -251,14 +237,7 @@ async function handle(req) {
   if (!uuid(owner)) return [400, { error: "Invalid owner" }];
   const url = new URL(req.url, "http://worker");
   const path = url.pathname;
-  const keeperMethods = path === '/keeper/sessions' ? ['GET', 'POST']
-    : /^\/keeper\/sessions\/[\da-f-]+$/i.test(path) ? ['GET']
-      : /^\/keeper\/sessions\/[\da-f-]+\/messages$/i.test(path) ? ['GET', 'POST']
-        : /^\/keeper\/sessions\/[\da-f-]+\/runs$/i.test(path) ? ['GET']
-          : /^\/keeper\/runs\/[\da-f-]+$/i.test(path) ? ['GET']
-            : /^\/keeper\/runs\/[\da-f-]+\/events$/i.test(path) ? ['GET']
-              : /^\/keeper\/runs\/[\da-f-]+\/(stop|resume)$/i.test(path) ? ['POST']
-              : path === '/keeper/schedule' ? ['GET', 'PUT'] : [];
+  const keeperMethods = path === '/keeper/schedule' ? ['GET', 'PUT'] : [];
   const familyMethods = path === '/tasks' ? ['POST']
     : /^\/tasks\/[\da-f-]+$/i.test(path) ? ['GET']
       : /^\/tasks\/[\da-f-]+\/assets$/i.test(path) ? ['GET']
@@ -283,64 +262,7 @@ async function handle(req) {
   if (keeperMethods.length) {
     const [keeperOwner] = await sql`SELECT id FROM owners WHERE id=${owner}`;
     if (!keeperOwner) return [409, { error: 'Connect Organize first' }];
-    const sessionId = path.startsWith('/keeper/sessions/') ? path.split('/')[3] : null;
-    const runId = path.startsWith('/keeper/runs/') ? path.split('/')[3] : null;
-    const offset = url.searchParams.get('cursor') || url.searchParams.get('after') || '0';
     try {
-      if (path === '/keeper/sessions' && req.method === 'GET') {
-        return [200, await listSessions(sql, owner, { cursor: offset, limit: url.searchParams.get('limit') || 50 })];
-      }
-      if (path === '/keeper/sessions' && req.method === 'POST') {
-        if (Object.keys(body).some((key) => key !== 'title')) return [400, { error: 'Invalid keeper session' }];
-        if ('title' in body && (typeof body.title !== 'string' || body.title.length > 200)) return [400, { error: 'Invalid keeper session title' }];
-        return [201, await createSession(sql, owner, { title: body.title })];
-      }
-      if (sessionId && !uuid(sessionId)) return [400, { error: 'Invalid keeper session' }];
-      if (runId && !uuid(runId)) return [400, { error: 'Invalid keeper run' }];
-      if (path.startsWith('/keeper/sessions/') && path.endsWith('/messages')) {
-        if (req.method === 'GET') {
-          return [200, await getSessionMessages(sql, owner, sessionId, { cursor: offset, limit: url.searchParams.get('limit') || 100 })];
-        }
-        if (Object.keys(body).some((key) => !['content', 'text', 'assetIds', 'options'].includes(key))) return [400, { error: 'Invalid keeper message' }];
-        const content = body.content ?? body.text ?? body.message;
-        if (typeof content !== 'string' || !content.trim() || content.length > 32_000) return [400, { error: 'Invalid keeper message' }];
-        const assetIds = body.assetIds ?? [];
-        if (!Array.isArray(assetIds) || assetIds.length > 1000 || !assetIds.every(uuid)) return [400, { error: 'Invalid keeper assets' }];
-        if (body.options !== undefined && (body.options === null || typeof body.options !== 'object' || Array.isArray(body.options))) return [400, { error: 'Invalid keeper options' }];
-        const queued = await enqueueMessage(sql, owner, sessionId, content, { assetIds, options: body.options || {} });
-        if (!queued) return [404, { error: 'Keeper session not found' }];
-        return [202, queued];
-      }
-      if (sessionId && path === `/keeper/sessions/${sessionId}`) {
-        const session = await getSession(sql, owner, sessionId);
-        return session ? [200, session] : [404, { error: 'Keeper session not found' }];
-      }
-      if (sessionId && path.endsWith('/runs')) {
-        const session = await getSession(sql, owner, sessionId);
-        if (!session) return [404, { error: 'Keeper session not found' }];
-        return [200, await listRuns(sql, owner, { sessionId, cursor: offset, limit: url.searchParams.get('limit') || 50 })];
-      }
-      if (runId && path.endsWith('/events')) {
-        const run = await getRun(sql, owner, runId);
-        if (!run) return [404, { error: 'Keeper run not found' }];
-        return [200, await getRunEvents(sql, owner, runId, { cursor: offset, limit: url.searchParams.get('limit') || 100 })];
-      }
-      if (runId && path.endsWith('/stop')) {
-        const stopped = await requestStop(sql, owner, runId);
-        if (!stopped) return [404, { error: 'Keeper run not found' }];
-        await keeper.stop(owner, runId);
-        return [200, stopped];
-      }
-      if (runId && path.endsWith('/resume')) {
-        const resumed = await resumeRun(sql, owner, runId);
-        if (!resumed) return [404, { error: 'Keeper run not found' }];
-        if (resumed.conflict) return [409, { error: 'Keeper run is not resumable' }];
-        return [202, resumed];
-      }
-      if (runId && path === `/keeper/runs/${runId}`) {
-        const run = await getRun(sql, owner, runId);
-        return run ? [200, run] : [404, { error: 'Keeper run not found' }];
-      }
       if (path === '/keeper/schedule' && req.method === 'GET') {
         const schedule = await getSchedule(sql, owner, engine.config.timeZone);
         return [200, schedule];

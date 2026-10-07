@@ -10,25 +10,25 @@ import { Kysely, sql, Updateable } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { LockableProperty } from 'src/database';
-import { OnEvent } from 'src/decorators';
-import type { MapAsset } from 'src/dtos/asset-response.dto';
-import { AuthDto } from 'src/dtos/auth.dto';
-import { AssetType, AssetVisibility, JobName, Permission } from 'src/enum';
-import { ArgOf } from 'src/repositories/event.repository';
-import type { AssetSearchOptions } from 'src/repositories/search.repository';
-import { DB } from 'src/schema';
-import { AssetExifTable } from 'src/schema/tables/asset-exif.table';
-import { AlbumService } from 'src/services/album.service';
-import { BaseService } from 'src/services/base.service';
+import { LockableProperty } from 'src/database.js';
+import { OnEvent } from 'src/decorators.js';
+import type { MapAsset } from 'src/dtos/asset-response.dto.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import { AssetType, AssetVisibility, JobName, Permission } from 'src/enum.js';
+import type { ArgOf } from 'src/repositories/event.repository.js';
+import type { AssetSearchOptions } from 'src/repositories/search.repository.js';
+import { DB } from 'src/schema/index.js';
+import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import { AlbumService } from 'src/services/album.service.js';
+import { BaseService } from 'src/services/base.service.js';
 import {
   ORGANIZER_FORWARD_ERROR,
   ORGANIZER_INTERNAL_HEADERS,
   OrganizerForwardOptions,
-} from 'src/services/organizer-contract';
-import { TagService } from 'src/services/tag.service';
-import { TrashService } from 'src/services/trash.service';
-import { getMyPartnerIds } from 'src/utils/asset.util';
+} from 'src/services/organizer-contract.js';
+import { TagService } from 'src/services/tag.service.js';
+import { TrashService } from 'src/services/trash.service.js';
+import { getMyPartnerIds } from 'src/utils/asset.util.js';
 
 type MetadataValues = Partial<
   Record<'description' | 'latitude' | 'longitude' | 'dateTimeOriginal' | 'timeZone', string | number | null>

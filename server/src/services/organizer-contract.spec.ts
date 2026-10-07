@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ORGANIZER_BRIDGE_CONTRACT, ORGANIZER_INTERNAL_HEADERS } from 'src/services/organizer-contract';
+import { ORGANIZER_BRIDGE_CONTRACT, ORGANIZER_INTERNAL_HEADERS } from 'src/services/organizer-contract.js';
 
 describe('family Organizer bridge contract', () => {
   it('maps additive browser routes to private worker paths', () => {

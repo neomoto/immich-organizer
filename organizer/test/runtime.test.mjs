@@ -130,39 +130,18 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
       assert.equal(replay.status, 409);
       assert.equal(replay.data.code, 'already_resolved');
     });
-    await t.test('Keeper persists chat, executes native tools, hydrates pixels, schedules housekeeping and isolates owners', async () => {
-      const session = success(await api('/organizer/keeper/sessions', { title: 'Runtime Keeper' }));
-      assert.match(session.id, /^[0-9a-f-]{36}$/i);
-      const queued = success(await api(`/organizer/keeper/sessions/${session.id}/messages`, { content: 'Inspect the runtime photo and report what you see.' }));
-      assert.match(queued.run.id, /^[0-9a-f-]{36}$/i);
-      const run = await until(
-        async () => success(await api(`/organizer/keeper/runs/${queued.run.id}`)),
-        value => value?.status === 'complete',
-        'Keeper run did not complete',
-      );
-      const messages = success(await api(`/organizer/keeper/sessions/${session.id}/messages`));
-      assert.ok(messages.messages.some(message => message.role === 'assistant' && /preview pixels/.test(message.content)));
-      assert.equal(JSON.stringify(messages).includes('data:image/'), false, 'Keeper transcript must not persist image bytes');
-      const events = success(await api(`/organizer/keeper/runs/${run.id}/events`));
-      assert.ok(events.events.some(event => event.type === 'tool.completed' && event.data.name === 'search_photos'));
-      assert.ok(events.events.some(event => event.type === 'tool.completed' && event.data.name === 'inspect_photo'));
-      assert.ok(events.events.some(event => event.type === 'tool.images_hydrated' && event.data.count > 0));
-      assert.equal(JSON.stringify(events).includes('data:image/'), false, 'Keeper events must not persist image bytes');
-      const cursor = events.events[0]?.seq;
-      if (cursor) assert.ok(success(await api(`/organizer/keeper/runs/${run.id}/events?cursor=${cursor}`)).events.length > 0);
+    await t.test('Keeper schedule is bridge-exposed and owner-isolated; chat routes are gone', async () => {
+      assert.equal((await api('/organizer/keeper/sessions', { title: 'Runtime Keeper' })).status, 404);
+      assert.equal((await api(`/organizer/keeper/sessions/${randomUUID()}/messages`, { content: 'Inspect the runtime photo.' })).status, 404);
+      assert.equal((await api(`/organizer/keeper/runs/${randomUUID()}/events`)).status, 404);
       const defaultSchedule = success(await api('/organizer/keeper/schedule'));
       assert.equal(defaultSchedule.hour, 3);
       const enabledSchedule = success(await api('/organizer/keeper/schedule', { enabled: true, hour: 3 }, 'PUT'));
       assert.equal(enabledSchedule.enabled, true);
-      const nextMessage = success(await api(`/organizer/keeper/sessions/${session.id}/messages`, { content: 'Pause this follow-up.' }));
-      const stopped = success(await api(`/organizer/keeper/runs/${nextMessage.run.id}/stop`, {}));
-      assert.equal(stopped.status, 'stopped');
-      const resumed = success(await api(`/organizer/keeper/runs/${nextMessage.run.id}/resume`, {}));
-      assert.equal(resumed.status, 'queued');
-      success(await api(`/organizer/keeper/runs/${nextMessage.run.id}/stop`, {}));
       token = adminToken;
       success(await api('/organizer/connect', {}));
-      assert.deepEqual(success(await api('/organizer/keeper/sessions')).sessions, [], 'Keeper sessions must be owner isolated');
+      const isolated = success(await api('/organizer/keeper/schedule'));
+      assert.equal(isolated.enabled, false, 'Keeper schedule must be owner isolated');
       token = ownerToken;
       success(await api('/organizer/keeper/schedule', { enabled: false }, 'PUT'));
     });

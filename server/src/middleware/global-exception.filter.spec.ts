@@ -1,6 +1,6 @@
 import { BadRequestException, HttpException } from '@nestjs/common';
-import { GlobalExceptionFilter } from 'src/middleware/global-exception.filter';
-import { ORGANIZER_FORWARD_ERROR } from 'src/services/organizer-contract';
+import { GlobalExceptionFilter } from 'src/middleware/global-exception.filter.js';
+import { ORGANIZER_FORWARD_ERROR } from 'src/services/organizer-contract.js';
 import { describe, expect, it } from 'vitest';
 
 describe(GlobalExceptionFilter.name, () => {

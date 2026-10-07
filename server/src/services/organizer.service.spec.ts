@@ -1,8 +1,8 @@
 import { HttpException, ServiceUnavailableException } from '@nestjs/common';
-import { AssetType, AssetVisibility } from 'src/enum';
-import { OrganizerService } from 'src/services/organizer.service';
-import { authStub } from 'test/fixtures/auth.stub';
-import { newTestService } from 'test/utils';
+import { AssetType, AssetVisibility } from 'src/enum.js';
+import { OrganizerService } from 'src/services/organizer.service.js';
+import { authStub } from 'test/fixtures/auth.stub.js';
+import { newTestService } from 'test/utils.js';
 import { describe, expect, it, vitest } from 'vitest';
 
 describe(OrganizerService.name, () => {

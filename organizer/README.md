@@ -12,8 +12,8 @@ and a separate PostgreSQL database. There is no additional user-facing port or l
 - Explicit approximate places and dates, field locks, manual facts, and undo history.
 - A durable PostgreSQL queue, encrypted Immich credentials, two concurrent requests,
   and an atomic daily request limit (5,000 by default).
-- An embedded Keeper with persistent sessions, visible tool activity, resumable
-  background runs, and optional daily housekeeping at 03:00 in the NAS timezone.
+- An embedded Keeper with visible tool activity, resumable scheduled runs, and
+  optional daily housekeeping at 03:00 in the NAS timezone.
 - A shared-admin Z.AI Coding Plan mode. Keeper text uses `glm-5.3` at the Coding
   Plan endpoint; vision uses the bundled `@z_ai/mcp-server` 0.1.5 over stdio.
 - Pilot mode does not apply metadata changes or discover the whole archive automatically.
@@ -44,7 +44,7 @@ Video timestamps are approximate. Web corroboration currently uses Wikipedia onl
 
 ## Install for a pilot
 
-1. Prepare a separate Immich v3.2.2 deployment using its standard release Compose file.
+1. Prepare a separate Immich v3.3.0 deployment using its standard release Compose file.
 2. Add `organizer/compose.yaml` as a Compose override. Use a released organizer server
    image and matching worker version, or build both images from the same commit.
    Release jobs also attach Linux amd64 `organizer-image-server.tar.gz` and
@@ -227,11 +227,6 @@ All `/api/organizer` routes require an Immich session and are owner-scoped:
 | `POST manifest` | Checksum-matched source provenance |
 | `GET events`, `GET history?offset=` | Managed albums and change journal (200 changes per page) |
 | `POST undo/:id` | Restore a change or resume interrupted undo, then suppress reapplication |
-| `GET/POST keeper/sessions` | List or create persistent Keeper chats |
-| `GET/POST keeper/sessions/:id/messages` | Read history or enqueue a visible user message |
-| `GET keeper/sessions/:id/runs` | List durable chat and scheduled runs |
-| `GET keeper/runs/:id`, `GET keeper/runs/:id/events?cursor=` | Read run status and incremental visible events |
-| `POST keeper/runs/:id/stop`, `POST keeper/runs/:id/resume` | Stop or resume from a checkpoint |
 | `GET/PUT keeper/schedule` | Read or configure daily NAS-local housekeeping |
 
 Rich results remain in the organizer database. A compact `organizer.v1` record is
@@ -310,7 +305,7 @@ CI supplies PostgreSQL and runs them. Install FFmpeg before the worker tests.
 The runtime deployment binds only to `127.0.0.1:18283` and uses synthetic credentials and fixtures.
 Only synthetic fixtures belong in the public repo.
 
-The server image overlays compiled server and web files on the pinned upstream v3.2.2 image.
+The server image overlays compiled server and web files on the pinned upstream v3.3.0 image.
 It retains upstream runtime dependencies and native tools. Rebuild both artifacts from the same commit before the image build.
 This packaging method requires compatible dependencies. A dependency change requires another runtime compatibility check.
 

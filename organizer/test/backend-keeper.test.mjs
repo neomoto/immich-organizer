@@ -8,7 +8,6 @@ import {
   getRun,
   getRunEvents,
   getSessionMessages,
-  listSessions,
   requestStop,
   resumeRun,
 } from "../src/keeper/session.mjs";
@@ -50,24 +49,6 @@ async function cleanup({ sql, owner, other }) {
   await sql`DELETE FROM owners WHERE id IN (${owner},${other})`;
   await sql.end();
 }
-
-test("keeper sessions are persistent, owner-scoped, and transcript-safe", { skip: !database }, async () => {
-  const fixture_ = await fixture();
-  try {
-    const { sql, owner, other } = fixture_;
-    const session = await createSession(sql, owner, { title: "Archive keeper" });
-    const queued = await enqueueMessage(sql, owner, session.id, "Show data:image/png;base64,AAAA apiKey=top-secret");
-    assert.equal((await listSessions(sql, other)).sessions.length, 0);
-    assert.equal((await getSessionMessages(sql, other, session.id)).messages.length, 0);
-    const visible = (await getSessionMessages(sql, owner, session.id)).messages[0];
-    assert.ok(!visible.content.includes("AAAA"));
-    assert.ok(!visible.content.includes("top-secret"));
-    assert.equal((await getRun(sql, other, queued.run.id)), null);
-    assert.equal((await getRunEvents(sql, other, queued.run.id)).events.length, 0);
-  } finally {
-    await cleanup(fixture_);
-  }
-});
 
 test("keeper execution checkpoints slices and resumes after restart", { skip: !database }, async () => {
   const fixture_ = await fixture();

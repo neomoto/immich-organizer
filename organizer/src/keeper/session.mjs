@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 /**
  * Persistent keeper records.  This module intentionally knows nothing about
  * Immich or a model provider.  It is the small durable boundary shared by the
- * HTTP adapter, the worker loop, and the scheduler.
+ * worker loop, the registered tools, and the provider adapters.
  */
 
 export const MAX_SESSION_TITLE = 200;
@@ -100,36 +100,6 @@ export async function getSession(sql, owner, id) {
   return row || null;
 }
 
-export async function listSessions(sql, owner, { cursor: after = 0, limit = DEFAULT_PAGE_SIZE } = {}) {
-  if (!isUuid(owner)) throw new TypeError("Invalid owner");
-  const offset = cursor(after);
-  const size = page(limit);
-  const rows = await sql`
-    SELECT id,owner,title,summary,summary_seq,created_at,updated_at
-    FROM keeper_sessions WHERE owner=${owner}
-    ORDER BY updated_at DESC,id DESC
-    LIMIT ${size + 1} OFFSET ${offset}`;
-  const sessions = rows.slice(0, size);
-  return { sessions, nextCursor: rows.length > size ? String(offset + size) : null };
-}
-
-export async function listRuns(sql, owner, { sessionId, cursor: after = 0, limit = DEFAULT_PAGE_SIZE } = {}) {
-  if (!isUuid(owner)) throw new TypeError("Invalid owner");
-  if (sessionId !== undefined && !isUuid(sessionId)) throw new TypeError("Invalid session");
-  const offset = cursor(after);
-  const size = page(limit);
-  const rows = await sql`
-    SELECT id,owner,session,source,status,prompt,asset_ids,options,lease_until,next_at,
-      stop_requested,slice_turns,slice_tool_calls,slice_mutations,total_turns,
-      total_tool_calls,total_mutations,checkpoint,blocked_reason,error,created_at,ended_at
-    FROM keeper_runs
-    WHERE owner=${owner} AND (${sessionId ?? null}::uuid IS NULL OR session=${sessionId ?? null}::uuid)
-    ORDER BY created_at DESC,id DESC
-    LIMIT ${size + 1} OFFSET ${offset}`;
-  const runs = rows.slice(0, size);
-  return { runs, nextCursor: rows.length > size ? String(offset + size) : null };
-}
-
 /** Create one durable run and its user/system message atomically. */
 export async function enqueueMessage(sql, owner, sessionId, content, {
   source = "chat",
@@ -162,12 +132,6 @@ export async function enqueueMessage(sql, owner, sessionId, content, {
     await tx`UPDATE keeper_sessions SET updated_at=now() WHERE owner=${owner} AND id=${sessionId}`;
     return { run, message };
   });
-}
-
-/** Create an autonomous run.  Its prompt is also retained as a visible system
- * message so a scheduled report has the same persistent history as chat. */
-export async function enqueueScheduledRun(sql, owner, sessionId, prompt, options = {}) {
-  return enqueueMessage(sql, owner, sessionId, prompt, { source: "schedule", options, role: "system" });
 }
 
 export async function appendMessage(sql, owner, sessionId, runId, role, content, message = {}) {
@@ -298,10 +262,4 @@ export async function compactSession(sql, owner, sessionId, summary, summarySeq)
     WHERE owner=${owner} AND id=${sessionId} AND summary_seq<=${Number(summarySeq)}
     RETURNING id,owner,title,summary,summary_seq,created_at,updated_at`;
   return row || null;
-}
-
-export function sessionError(message, status = 400) {
-  const error = new Error(message);
-  error.status = status;
-  return error;
 }
