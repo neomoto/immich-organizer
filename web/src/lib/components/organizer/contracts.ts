@@ -314,6 +314,7 @@ export interface ProviderSettingsWrite {
   visionTransport?: VisionTransport;
   visionEndpoint?: string;
   visionModel?: string;
+  reasoningEffort?: string | null;
   /** Accepted on writes only; never returned. */
   key?: string;
   dailyLimit?: number;
@@ -324,6 +325,7 @@ export interface ProviderSettingsStatus {
   text: { endpoint: string; model: string; configured: boolean; failure?: string | null };
   vision: { endpoint: string; model: string; transport: VisionTransport; configured: boolean; failure?: string | null };
   embedding?: { endpoint: string | null; model: string | null; dims: number | null; configured: boolean; failure?: string | null };
+  reasoningEffort?: string | null;
   source: 'saved' | 'environment' | 'none';
   dailyLimit: number;
   providerSlots: 2;

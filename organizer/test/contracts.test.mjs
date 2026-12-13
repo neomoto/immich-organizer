@@ -244,10 +244,15 @@ test("provider writes accept a key only as input and public status is a strict r
     parseProviderSettingsWrite({
       mode: "direct",
       textEndpoint: "https://api.example.test/v1",
+      reasoningEffort: "xhigh",
       key: "write-only",
       dailyLimit: 10,
     }).mode,
     "direct",
+  );
+  assert.throws(
+    () => parseProviderSettingsWrite({ reasoningEffort: "turbo" }),
+    /reasoningEffort/,
   );
   assert.throws(
     () =>

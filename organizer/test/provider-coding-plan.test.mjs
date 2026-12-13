@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "../src/store.mjs";
-import { loadConfig, MCP_MODEL_LABEL } from "../src/config.mjs";
+import { applySavedProviderConfig, loadConfig, MCP_MODEL_LABEL } from "../src/config.mjs";
+import { providerStatus } from "../src/family.mjs";
 import { OpenAICompatibleProvider, withProviderCall } from "../src/keeper/provider.mjs";
 import { ZaiVisionMcpProvider } from "../src/keeper/mcp.mjs";
 import { Engine } from "../src/engine.mjs";
@@ -158,4 +159,28 @@ test("shared provider call quota and slot wrapper remains atomic", { skip: !data
     await sql`DELETE FROM owners WHERE id=${owner}`;
     await sql.end();
   }
+});
+
+test("switching from Coding Plan env to saved direct HTTP sets vision endpoint and reasoningEffort in one pass", () => {
+  const aiConfig = loadConfig({ AI_PROVIDER: "zai-coding-plan", Z_AI_API_KEY: "admin-key" });
+  assert.equal(aiConfig.vision.transport, "mcp");
+  applySavedProviderConfig(aiConfig, {
+    mode: "direct",
+    visionTransport: "http",
+    textEndpoint: "http://192.168.1.191:8000/v1",
+    textModel: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+    visionEndpoint: "http://192.168.1.191:8000/v1",
+    visionModel: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+    reasoningEffort: "xhigh",
+    key: "splash-local-qwen4",
+  });
+  assert.equal(aiConfig.mode, "direct");
+  assert.equal(aiConfig.vision.transport, "http");
+  assert.equal(aiConfig.vision.mode, "direct");
+  assert.equal(aiConfig.vision.base, "http://192.168.1.191:8000/v1");
+  assert.equal(aiConfig.vision.reasoningEffort, "xhigh");
+  assert.equal(aiConfig.keeper.reasoningEffort, "xhigh");
+  const status = providerStatus(aiConfig, { mode: "direct", visionTransport: "http", visionEndpoint: "http://192.168.1.191:8000/v1", visionModel: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", reasoningEffort: "xhigh" }, "saved");
+  assert.equal(status.reasoningEffort, "xhigh");
+  assert.equal(status.vision.endpoint, "http://192.168.1.191:8000/v1");
 });

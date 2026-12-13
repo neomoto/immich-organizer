@@ -9,7 +9,7 @@ import {
   eventKey,
 } from "../src/policy.mjs";
 import { secretBox } from "../src/store.mjs";
-import { analyze, lookupPlace } from "../src/vision.mjs";
+import { analyze, lookupPlace, normalizeObservation } from "../src/vision.mjs";
 const asset = {
   id: "test",
   fileCreatedAt: "2024-09-12T00:00:00Z",
@@ -175,4 +175,61 @@ test("web lookup uses a fixed public endpoint", async () => {
     return new Response('{"query":{"pages":{}}}');
   });
   assert.equal(used.hostname, "en.wikipedia.org");
+});
+test("normalizeObservation repairs minor JSON formatting slips without fabricating evidence", () => {
+  const repaired = normalizeObservation({
+    caption: "  Street scene  ",
+    objects: null,
+    activities: [{ name: "walking" }, "walking", ""],
+    tags: ["tokyo", null],
+    ocr: undefined,
+    category: "PHOTO",
+    evidence: [
+      { id: "e1", kind: "visual", text: "Shibuya crossing" },
+      { id: "e1", kind: "text", text: "Signage" },
+      { id: "badweb", kind: "web", text: "Missing URL" },
+    ],
+    date: { start: "2024-02-15", end: "2024-02-18", precision: "month", kind: "capture", confidence: "high", evidenceIds: ["e1", "ghost"] },
+    location: { name: "Tokyo", latitude: 35.66, longitude: 139.7, precision: "city", kind: "capture", confidence: "medium", evidenceIds: ["ghost"] },
+    event: "",
+  });
+  const validated = validateObservation(repaired);
+  assert.equal(validated.caption, "Street scene");
+  assert.deepEqual(validated.objects, []);
+  assert.deepEqual(validated.activities, ["walking"]);
+  assert.deepEqual(validated.tags, ["tokyo"]);
+  assert.deepEqual(validated.ocr, []);
+  assert.equal(validated.category, "photo");
+  assert.equal(validated.evidence.length, 2);
+  assert.equal(validated.evidence[1].id, "e1_2");
+  assert.deepEqual(validated.date, {
+    start: "2024-02-01",
+    end: "2024-02-29",
+    precision: "month",
+    kind: "capture",
+    confidence: "high",
+    evidenceIds: ["e1"],
+  });
+  assert.equal(validated.location, null);
+  assert.equal(validated.event, null);
+});
+test("analyze forwards reasoningEffort and maxTokens and parses fenced JSON", async () => {
+  let sent;
+  const obs = observation();
+  const result = await analyze(
+    ["data:image/jpeg;base64,AA=="],
+    { filename: "test" },
+    { base: "http://192.168.1.191:8000/v1", model: "qwen4", key: "local", reasoningEffort: "xhigh", maxTokens: 16384 },
+    async (_url, options) => {
+      sent = JSON.parse(options.body);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "```json\n" + JSON.stringify({ ...obs, activities: null }) + "\n```" } }],
+        }),
+      );
+    },
+  );
+  assert.equal(sent.reasoning_effort, "xhigh");
+  assert.equal(sent.max_tokens, 16384);
+  assert.deepEqual(result.activities, []);
 });

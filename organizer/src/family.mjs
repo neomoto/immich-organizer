@@ -1018,11 +1018,13 @@ export function providerStatus(config, saved = {}, source = "environment") {
   const visionTransport = saved.visionTransport || config.vision?.transport || "http";
   const visionEndpoint = visionTransport === "mcp" ? "zai-mcp-server" : saved.visionEndpoint || config.vision?.base;
   const visionModel = saved.visionModel || config.vision?.model;
+  const reasoningEffort = saved.reasoningEffort || config.vision?.reasoningEffort || null;
   const configured = Boolean(saved.key || config.keeper?.key);
   return {
     mode,
     text: { endpoint: textEndpoint, model: textModel, configured, failure: null },
     vision: { endpoint: visionEndpoint, model: visionModel, transport: visionTransport, configured, failure: null },
+    reasoningEffort,
     source,
     dailyLimit: Number(saved.dailyLimit || 5000),
     providerSlots: 2,
@@ -1030,9 +1032,11 @@ export function providerStatus(config, saved = {}, source = "environment") {
   };
 }
 
+const VALID_REASONING_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
+
 export async function writeProviderSettings(sql, box, current, body) {
   if (!object(body)) throw new InvalidRequest("Invalid provider settings");
-  const allowed = new Set(["mode", "textEndpoint", "textModel", "visionTransport", "visionEndpoint", "visionModel", "key", "dailyLimit"]);
+  const allowed = new Set(["mode", "textEndpoint", "textModel", "visionTransport", "visionEndpoint", "visionModel", "reasoningEffort", "key", "dailyLimit"]);
   if (Object.keys(body).some((key) => !allowed.has(key))) throw new InvalidRequest("Invalid provider settings");
   if (body.mode !== undefined && !["direct", "zai-coding-plan"].includes(body.mode)) throw new InvalidRequest("Invalid provider mode");
   if (body.visionTransport !== undefined && !["http", "mcp"].includes(body.visionTransport)) throw new InvalidRequest("Invalid vision transport");
@@ -1041,6 +1045,15 @@ export async function writeProviderSettings(sql, box, current, body) {
     if (body[key] !== undefined) {
       if (typeof body[key] !== "string" || body[key].length > 300 || !body[key].trim()) throw new InvalidRequest(`Invalid ${key}`);
       next[key] = body[key].trim();
+    }
+  }
+  if (body.reasoningEffort !== undefined) {
+    if (body.reasoningEffort === null || body.reasoningEffort === "") {
+      delete next.reasoningEffort;
+    } else if (typeof body.reasoningEffort === "string" && VALID_REASONING_EFFORTS.has(body.reasoningEffort.trim().toLowerCase())) {
+      next.reasoningEffort = body.reasoningEffort.trim().toLowerCase();
+    } else {
+      throw new InvalidRequest("Invalid reasoningEffort");
     }
   }
   for (const key of ["textEndpoint", "visionEndpoint"]) {

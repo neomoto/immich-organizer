@@ -7,6 +7,9 @@ export const DEFAULT_DIRECT_BASE = "https://api.z.ai/api/paas/v4";
 export const DEFAULT_CODING_PLAN_MODEL = "glm-5.3";
 export const DEFAULT_DIRECT_MODEL = "glm-5v-turbo";
 export const MCP_MODEL_LABEL = "zai-mcp-server@0.1.5 (bundled model)";
+export const DEFAULT_VISION_MAX_TOKENS = 16_384;
+export const DEFAULT_VISION_TIMEOUT_MS = 600_000;
+export const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
 
 function value(env, ...names) {
   for (const name of names) {
@@ -18,6 +21,51 @@ function value(env, ...names) {
 function positiveInt(raw, fallback, maximum) {
   const parsed = Number(raw);
   return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
+}
+
+export function normalizeReasoningEffort(raw) {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw !== "string") {
+    const error = Error("Invalid reasoningEffort");
+    error.configuration = true;
+    throw error;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return "";
+  if (!REASONING_EFFORTS.includes(normalized)) {
+    const error = Error(`Unsupported VISION_REASONING_EFFORT: ${raw}`);
+    error.configuration = true;
+    throw error;
+  }
+  return normalized;
+}
+
+/**
+ * Apply saved database provider overrides onto a loaded runtime config.
+ * Vision transport must be updated before checking whether the HTTP vision
+ * endpoint applies, otherwise switching from Coding Plan (mcp) to Direct
+ * (http) would skip updating `vision.base` until a second save/restart.
+ */
+export function applySavedProviderConfig(aiConfig, saved = {}) {
+  if (saved.mode) aiConfig.mode = saved.mode;
+  if (saved.visionTransport) aiConfig.vision.transport = saved.visionTransport;
+  aiConfig.keeper.mode = aiConfig.mode;
+  aiConfig.vision.mode = aiConfig.mode;
+  if (saved.textEndpoint) aiConfig.keeper.base = saved.textEndpoint;
+  if (saved.textModel) aiConfig.keeper.model = saved.textModel;
+  if (saved.visionEndpoint && aiConfig.vision.transport !== "mcp") aiConfig.vision.base = saved.visionEndpoint;
+  if (saved.visionModel) aiConfig.vision.model = saved.visionModel;
+  if (saved.reasoningEffort !== undefined) {
+    const effort = normalizeReasoningEffort(saved.reasoningEffort);
+    aiConfig.keeper.reasoningEffort = effort;
+    aiConfig.vision.reasoningEffort = effort;
+  }
+  if (saved.key) {
+    aiConfig.keeper.key = saved.key;
+    aiConfig.vision.key = saved.key;
+    aiConfig.visionMcp.key = saved.key;
+  }
+  return aiConfig;
 }
 
 /**
@@ -41,6 +89,9 @@ export function loadConfig(env = process.env) {
     : value(env, "VISION_API_KEY") ? "VISION_API_KEY" : key ? "Z_AI_API_KEY_ALIAS" : "missing";
   const state = { textFailure: null, visionFailure: null, embeddingFailure: null };
   const embedding = loadEmbeddingConfig(env);
+  const maxTokens = positiveInt(env.VISION_MAX_TOKENS, DEFAULT_VISION_MAX_TOKENS, 32_768);
+  const timeoutMs = positiveInt(env.VISION_TIMEOUT_MS, DEFAULT_VISION_TIMEOUT_MS, 900_000);
+  const reasoningEffort = normalizeReasoningEffort(value(env, "VISION_REASONING_EFFORT"));
   const keeper = mode === AI_PROVIDER_ZAI_CODING_PLAN
     ? {
         mode,
@@ -48,6 +99,9 @@ export function loadConfig(env = process.env) {
         model: value(env, "KEEPER_MODEL") || DEFAULT_CODING_PLAN_MODEL,
         key,
         keySource,
+        maxTokens,
+        timeoutMs,
+        reasoningEffort,
       }
     : {
         mode,
@@ -55,9 +109,12 @@ export function loadConfig(env = process.env) {
         model: value(env, "KEEPER_MODEL", "VISION_MODEL") || DEFAULT_DIRECT_MODEL,
         key,
         keySource,
+        maxTokens,
+        timeoutMs,
+        reasoningEffort,
       };
   const vision = mode === AI_PROVIDER_ZAI_CODING_PLAN
-    ? { mode, transport: "mcp", model: MCP_MODEL_LABEL, key, keySource }
+    ? { mode, transport: "mcp", model: MCP_MODEL_LABEL, key, keySource, maxTokens, timeoutMs, reasoningEffort }
     : {
         mode,
         transport: "http",
@@ -65,6 +122,9 @@ export function loadConfig(env = process.env) {
         model: value(env, "VISION_MODEL") || DEFAULT_DIRECT_MODEL,
         key,
         keySource,
+        maxTokens,
+        timeoutMs,
+        reasoningEffort,
       };
   return {
     mode,

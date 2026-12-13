@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { redactVisible, visibleContent } from "./session.mjs";
 
 const DEFAULT_LEASE_SECONDS = 90;
-const DEFAULT_REQUEST_TIMEOUT = 120_000;
+const DEFAULT_REQUEST_TIMEOUT = 600_000;
 
 function localDay(timeZone, date = new Date()) {
   try {
@@ -209,8 +209,9 @@ export class OpenAICompatibleProvider {
     validateToolTranscript(safeMessages);
     const body = {
       model: this.config.model || "glm-5v-turbo",
-      max_tokens: Math.max(1, Math.min(8_000, Number(maxTokens) || 2_000)),
+      max_tokens: Math.max(1, Math.min(16_384, Number(maxTokens) || Number(this.config.maxTokens) || 2_000)),
       temperature: Number.isFinite(temperature) ? temperature : 0.1,
+      ...(this.config.reasoningEffort ? { reasoning_effort: this.config.reasoningEffort } : {}),
       messages: safeMessages,
     };
     if (Array.isArray(tools) && tools.length) body.tools = redactVisible(tools).slice(0, 64);

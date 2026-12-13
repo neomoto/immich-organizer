@@ -585,6 +585,7 @@ export function isVisibleNativeAsset(asset) {
 
 export const PROVIDER_MODES = Object.freeze(["direct", "zai-coding-plan"]);
 export const VISION_TRANSPORTS = Object.freeze(["http", "mcp"]);
+export const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
 const PROVIDER_WRITE_KEYS = [
   "mode",
   "textEndpoint",
@@ -592,6 +593,7 @@ const PROVIDER_WRITE_KEYS = [
   "visionTransport",
   "visionEndpoint",
   "visionModel",
+  "reasoningEffort",
   "key",
   "dailyLimit",
 ];
@@ -630,6 +632,13 @@ export function parseProviderSettingsWrite(value) {
     !VISION_TRANSPORTS.includes(value.visionTransport)
   )
     fail("Invalid vision transport");
+  if (value.reasoningEffort !== undefined && value.reasoningEffort !== null && value.reasoningEffort !== "") {
+    if (
+      typeof value.reasoningEffort !== "string" ||
+      !REASONING_EFFORTS.includes(value.reasoningEffort.trim().toLowerCase())
+    )
+      fail("Invalid reasoningEffort");
+  }
   if (value.mode === "direct" && value.visionTransport === "mcp")
     fail("Direct provider requires HTTP vision transport");
   if (value.mode === "zai-coding-plan" && value.visionTransport === "http")
@@ -673,6 +682,7 @@ export function assertPublicProviderStatus(value) {
       "mode",
       "text",
       "vision",
+      "reasoningEffort",
       "source",
       "dailyLimit",
       "providerSlots",

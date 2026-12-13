@@ -3,7 +3,7 @@ import { timingSafeEqual, randomUUID } from "node:crypto";
 import { connect, secretBox, claimRun, completeRun, scheduleCatchup, reconcileHiddenAssets, enqueueEmbeddings } from "./store.mjs";
 import { DEFAULTS, validDay } from "./policy.mjs";
 import { Engine } from "./engine.mjs";
-import { loadConfig } from "./config.mjs";
+import { applySavedProviderConfig, loadConfig } from "./config.mjs";
 import { createProvider } from "./keeper/provider.mjs";
 import { createVisionMcpProvider } from "./keeper/mcp.mjs";
 import { KeeperHarness, recoverKeeperLeases } from "./keeper/harness.mjs";
@@ -41,17 +41,7 @@ if (hiddenAssetsReconciled)
 const environmentProvider = loadConfig(process.env);
 const aiConfig = loadConfig(process.env);
 const savedProvider = await loadProviderSettings(sql, box);
-if (savedProvider.mode) aiConfig.mode = savedProvider.mode;
-if (savedProvider.textEndpoint) aiConfig.keeper.base = savedProvider.textEndpoint;
-if (savedProvider.textModel) aiConfig.keeper.model = savedProvider.textModel;
-if (savedProvider.visionEndpoint && aiConfig.vision.transport !== "mcp") aiConfig.vision.base = savedProvider.visionEndpoint;
-if (savedProvider.visionModel) aiConfig.vision.model = savedProvider.visionModel;
-if (savedProvider.visionTransport) aiConfig.vision.transport = savedProvider.visionTransport;
-if (savedProvider.key) {
-  aiConfig.keeper.key = savedProvider.key;
-  aiConfig.vision.key = savedProvider.key;
-  aiConfig.visionMcp.key = savedProvider.key;
-}
+applySavedProviderConfig(aiConfig, savedProvider);
 // The coding-plan MCP provider binds the effective key at construction, so
 // every provider-settings write or reset must rebuild it from the resolved
 // mode/key rather than keep a stale (or null) instance around.
@@ -180,7 +170,12 @@ async function testProviderSettings(config, body = {}) {
       const response = await fetch(`${base}/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Connection test" }] }),
+        body: JSON.stringify({
+          model,
+          max_tokens: 1,
+          ...(mode === "direct" ? { reasoning_effort: "low" } : {}),
+          messages: [{ role: "user", content: "Connection test" }],
+        }),
         signal: AbortSignal.timeout(10_000),
       });
       await response.body?.cancel().catch(() => {});
@@ -337,19 +332,13 @@ async function handle(req) {
       }
       if (path === '/admin/provider' && req.method === 'PUT') {
         const next = await writeProviderSettings(sql, box, savedProvider, body);
+        for (const key of Object.keys(savedProvider)) delete savedProvider[key];
         Object.assign(savedProvider, next);
-        if (next.mode) aiConfig.mode = next.mode;
-        if (next.mode) engine.config.aiProvider = next.mode;
-        if (next.textEndpoint) aiConfig.keeper.base = next.textEndpoint;
-        if (next.textModel) aiConfig.keeper.model = next.textModel;
-        if (next.visionEndpoint && aiConfig.vision.transport !== 'mcp') aiConfig.vision.base = next.visionEndpoint;
-        if (next.visionModel) aiConfig.vision.model = next.visionModel;
-        if (next.visionTransport) aiConfig.vision.transport = next.visionTransport;
-        if (next.key) {
-          aiConfig.keeper.key = next.key;
-          aiConfig.vision.key = next.key;
-          aiConfig.visionMcp.key = next.key;
-        }
+        // Reset runtime effort/endpoints from environment when cleared in saved settings.
+        aiConfig.keeper.reasoningEffort = environmentProvider.keeper.reasoningEffort;
+        aiConfig.vision.reasoningEffort = environmentProvider.vision.reasoningEffort;
+        applySavedProviderConfig(aiConfig, savedProvider);
+        engine.config.aiProvider = aiConfig.mode;
         if (next.dailyLimit) await sql`UPDATE owners SET settings=jsonb_set(settings,'{dailyLimit}',${String(next.dailyLimit)}::jsonb) WHERE true`;
         engine.config.visionMcpProvider = visionMcpProviderFor(aiConfig);
         return [200, providerStatus(aiConfig, savedProvider, 'saved')];
@@ -357,7 +346,7 @@ async function handle(req) {
       if (path === '/admin/provider/test' && req.method === 'POST') return [200, await testProviderSettings(aiConfig, body)];
       if (path === '/admin/provider/reset' && req.method === 'POST') {
         await resetProviderSettings(sql);
-        for (const key of ['mode', 'textEndpoint', 'textModel', 'visionTransport', 'visionEndpoint', 'visionModel', 'key', 'dailyLimit', 'updatedAt']) delete savedProvider[key];
+        for (const key of ['mode', 'textEndpoint', 'textModel', 'visionTransport', 'visionEndpoint', 'visionModel', 'reasoningEffort', 'key', 'dailyLimit', 'updatedAt']) delete savedProvider[key];
         aiConfig.mode = environmentProvider.mode;
         Object.assign(aiConfig.keeper, environmentProvider.keeper);
         Object.assign(aiConfig.vision, environmentProvider.vision);
