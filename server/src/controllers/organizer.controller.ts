@@ -1,12 +1,12 @@
 import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { createZodDto } from 'nestjs-zod';
+import z from 'zod';
 import type { AuthDto } from 'src/dtos/auth.dto.js';
+import type { UUIDParamDto } from 'src/validation.js';
 import { Permission } from 'src/enum.js';
 import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
 import { OrganizerService } from 'src/services/organizer.service.js';
-import type { UUIDParamDto } from 'src/validation.js';
-import z from 'zod';
 
 class OrganizerBody extends createZodDto(z.record(z.string(), z.unknown())) {}
 

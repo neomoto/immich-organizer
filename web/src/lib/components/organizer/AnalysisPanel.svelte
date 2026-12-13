@@ -158,7 +158,11 @@
       <p class="my-1 text-sm opacity-70">
         Keeper never writes dates, places, descriptions, tags, or albums from this finding automatically.
       </p>
-      <pre class="max-h-48 overflow-auto text-xs wrap-break-word whitespace-pre-wrap">{JSON.stringify(analysis.proposal, null, 2)}</pre>
+      <pre class="max-h-48 overflow-auto text-xs wrap-break-word whitespace-pre-wrap">{JSON.stringify(
+          analysis.proposal,
+          null,
+          2,
+        )}</pre>
       <a class="text-sm text-immich-primary" href="/keeper?section=review">Open review inbox</a>
     </section>
   {/if}

@@ -324,7 +324,13 @@ export interface ProviderSettingsStatus {
   mode: ProviderMode;
   text: { endpoint: string; model: string; configured: boolean; failure?: string | null };
   vision: { endpoint: string; model: string; transport: VisionTransport; configured: boolean; failure?: string | null };
-  embedding?: { endpoint: string | null; model: string | null; dims: number | null; configured: boolean; failure?: string | null };
+  embedding?: {
+    endpoint: string | null;
+    model: string | null;
+    dims: number | null;
+    configured: boolean;
+    failure?: string | null;
+  };
   reasoningEffort?: string | null;
   source: 'saved' | 'environment' | 'none';
   dailyLimit: number;

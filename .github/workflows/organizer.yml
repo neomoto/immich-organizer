@@ -38,8 +38,8 @@ jobs:
       - run: npx --yes pnpm@11.13.1 --filter immich-web prepare
       - run: npx --yes pnpm@11.13.1 --filter immich-web check:typescript
       - run: npx --yes pnpm@11.13.1 --filter immich-web check:svelte
-      - run: npx --yes pnpm@11.13.1 --filter immich-web exec eslint src/lib/components/organizer 'src/routes/(user)/organize'
-      - run: npx --yes pnpm@11.13.1 --filter immich-web exec vitest run src/lib/components/organizer 'src/routes/(user)/organize'
+      - run: npx --yes pnpm@11.13.1 --filter immich-web exec eslint src/lib/components/organizer
+      - run: npx --yes pnpm@11.13.1 --filter immich-web exec vitest run src/lib/components/organizer
       - run: npx --yes pnpm@11.13.1 --filter immich build
       - run: npx --yes pnpm@11.13.1 --filter immich-web build
       - run: docker build -f organizer/Dockerfile -t immich-organizer-worker:test .

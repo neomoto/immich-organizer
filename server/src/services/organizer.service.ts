@@ -6,17 +6,17 @@ import {
   Injectable,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { Kysely, sql, Updateable } from 'kysely';
+import { Kysely, Updateable, sql } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { LockableProperty } from 'src/database.js';
-import { OnEvent } from 'src/decorators.js';
 import type { MapAsset } from 'src/dtos/asset-response.dto.js';
-import { AuthDto } from 'src/dtos/auth.dto.js';
-import { AssetType, AssetVisibility, JobName, Permission } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
 import type { AssetSearchOptions } from 'src/repositories/search.repository.js';
+import { LockableProperty } from 'src/database.js';
+import { OnEvent } from 'src/decorators.js';
+import { AuthDto } from 'src/dtos/auth.dto.js';
+import { AssetType, AssetVisibility, JobName, Permission } from 'src/enum.js';
 import { DB } from 'src/schema/index.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
 import { AlbumService } from 'src/services/album.service.js';
@@ -53,7 +53,7 @@ type NativeFallbackSnapshot = {
 const normal = (key: string, value: unknown) =>
   key === 'description'
     ? (value ?? '')
-    : key === 'dateTimeOriginal' && value != null
+    : key === 'dateTimeOriginal' && value !== null && value !== undefined
       ? new Date(String(value)).toISOString()
       : (value ?? null);
 // Worker parity for location matching (search.mjs normalizeText): the native
@@ -160,34 +160,35 @@ export class OrganizerService extends BaseService {
           Object.entries(values).every(
             ([key, value]) => normal(key, current[key as keyof typeof current]) === normal(key, value),
           );
-        if (!matches(body.after)) {
-          if (!matches(body.before)) {
-            throw new ConflictException('A newer edit prevents this change');
-          }
-          const update: Updateable<AssetExifTable> = {};
-          for (const key of fields) {
-            if (!(key in body.after)) {
-              continue;
-            }
-            const value = body.after[key];
-            Object.assign(update, {
-              [key]:
-                key === 'dateTimeOriginal' && value != null
-                  ? new Date(String(value))
-                  : key === 'description'
-                    ? (value ?? '')
-                    : value,
-            });
-          }
-          const locks = [
-            ...new Set([...(current.lockedProperties || []), ...Object.keys(body.after)]),
-          ] as LockableProperty[];
-          await tx
-            .updateTable('asset_exif')
-            .set({ ...update, lockedProperties: locks })
-            .where('assetId', '=', id)
-            .execute();
+        if (matches(body.after)) {
+          return;
         }
+        if (!matches(body.before)) {
+          throw new ConflictException('A newer edit prevents this change');
+        }
+        const update: Updateable<AssetExifTable> = {};
+        for (const key of fields) {
+          if (!(key in body.after)) {
+            continue;
+          }
+          const value = body.after[key];
+          Object.assign(update, {
+            [key]:
+              key === 'dateTimeOriginal' && value !== null && value !== undefined
+                ? new Date(String(value))
+                : key === 'description'
+                  ? (value ?? '')
+                  : value,
+          });
+        }
+        const locks = [
+          ...new Set([...(current.lockedProperties || []), ...Object.keys(body.after)]),
+        ] as LockableProperty[];
+        await tx
+          .updateTable('asset_exif')
+          .set({ ...update, lockedProperties: locks })
+          .where('assetId', '=', id)
+          .execute();
       });
     if (typeof this.assetRepository.withMetadataLock === 'function') {
       await this.assetRepository.withMetadataLock(id, updateMetadata);
@@ -401,9 +402,8 @@ export class OrganizerService extends BaseService {
     while (results.length < limit && scanned < snapshot.assetIds.length) {
       const candidates = snapshot.assetIds.slice(scanned, scanned + limit - results.length);
       const allowed = await this.checkAccess({ auth, permission: Permission.AssetRead, ids: candidates });
-      const byId = new Map(
-        (await this.assetRepository.getByIdsWithAllRelationsButStacks(candidates)).map((asset) => [asset.id, asset]),
-      );
+      const candidateAssets = await this.assetRepository.getByIdsWithAllRelationsButStacks(candidates);
+      const byId = new Map(candidateAssets.map((asset) => [asset.id, asset]));
       for (let offset = 0; offset < candidates.length && results.length < limit; offset++) {
         const id = candidates[offset];
         const asset = byId.get(id);
@@ -440,9 +440,7 @@ export class OrganizerService extends BaseService {
       scanned += candidates.length;
     }
     const nextCursor =
-      scanned < snapshot.assetIds.length
-        ? this.encodeNativeFallbackCursor(auth, snapshot, scanned, limit)
-        : null;
+      scanned < snapshot.assetIds.length ? this.encodeNativeFallbackCursor(auth, snapshot, scanned, limit) : null;
     return {
       searchId: snapshot.id,
       query: snapshot.query,
@@ -461,12 +459,7 @@ export class OrganizerService extends BaseService {
 
   // v2: `p` is the last scanned candidate index (v1 encoded a page number);
   // stale v1 cursors are rejected instead of being misread as positions.
-  private encodeNativeFallbackCursor(
-    auth: AuthDto,
-    snapshot: NativeFallbackSnapshot,
-    position: number,
-    limit: number,
-  ) {
+  private encodeNativeFallbackCursor(auth: AuthDto, snapshot: NativeFallbackSnapshot, position: number, limit: number) {
     const mac = createHmac('sha256', auth.user.id)
       .update(`${snapshot.id}:${snapshot.identity}:${position}:${limit}`)
       .digest('hex');

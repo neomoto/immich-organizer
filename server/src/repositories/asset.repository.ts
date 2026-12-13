@@ -191,63 +191,63 @@ export class AssetRepository {
       let query = connection;
       if (audio) {
         (query as any) = connection.with('audio', (qb) =>
-        qb
-          .insertInto('asset_audio')
-          .values(audio)
-          .onConflict((oc) =>
-            oc.column('assetId').doUpdateSet(({ ref }) => ({
-              bitrate: ref('excluded.bitrate'),
-              index: ref('excluded.index'),
-              profile: ref('excluded.profile'),
-              codecName: ref('excluded.codecName'),
-            })),
-          ),
+          qb
+            .insertInto('asset_audio')
+            .values(audio)
+            .onConflict((oc) =>
+              oc.column('assetId').doUpdateSet(({ ref }) => ({
+                bitrate: ref('excluded.bitrate'),
+                index: ref('excluded.index'),
+                profile: ref('excluded.profile'),
+                codecName: ref('excluded.codecName'),
+              })),
+            ),
         );
       }
 
       if (video) {
         (query as any) = query.with('video', (qb) =>
-        qb
-          .insertInto('asset_video')
-          .values(video)
-          .onConflict((oc) =>
-            oc.column('assetId').doUpdateSet(({ ref }) => ({
-              bitrate: ref('excluded.bitrate'),
-              frameCount: ref('excluded.frameCount'),
-              timeBase: ref('excluded.timeBase'),
-              index: ref('excluded.index'),
-              profile: ref('excluded.profile'),
-              level: ref('excluded.level'),
-              colorPrimaries: ref('excluded.colorPrimaries'),
-              colorTransfer: ref('excluded.colorTransfer'),
-              colorMatrix: ref('excluded.colorMatrix'),
-              dvProfile: ref('excluded.dvProfile'),
-              dvLevel: ref('excluded.dvLevel'),
-              dvBlSignalCompatibilityId: ref('excluded.dvBlSignalCompatibilityId'),
-              codecName: ref('excluded.codecName'),
-              formatName: ref('excluded.formatName'),
-              formatLongName: ref('excluded.formatLongName'),
-              pixelFormat: ref('excluded.pixelFormat'),
-            })),
-          ),
+          qb
+            .insertInto('asset_video')
+            .values(video)
+            .onConflict((oc) =>
+              oc.column('assetId').doUpdateSet(({ ref }) => ({
+                bitrate: ref('excluded.bitrate'),
+                frameCount: ref('excluded.frameCount'),
+                timeBase: ref('excluded.timeBase'),
+                index: ref('excluded.index'),
+                profile: ref('excluded.profile'),
+                level: ref('excluded.level'),
+                colorPrimaries: ref('excluded.colorPrimaries'),
+                colorTransfer: ref('excluded.colorTransfer'),
+                colorMatrix: ref('excluded.colorMatrix'),
+                dvProfile: ref('excluded.dvProfile'),
+                dvLevel: ref('excluded.dvLevel'),
+                dvBlSignalCompatibilityId: ref('excluded.dvBlSignalCompatibilityId'),
+                codecName: ref('excluded.codecName'),
+                formatName: ref('excluded.formatName'),
+                formatLongName: ref('excluded.formatLongName'),
+                pixelFormat: ref('excluded.pixelFormat'),
+              })),
+            ),
         );
       }
 
       if (keyframes) {
         (query as any) = query.with('keyframe', (qb) =>
-        qb
-          .insertInto('asset_keyframe')
-          .values(keyframes)
-          .onConflict((oc) =>
-            oc.column('assetId').doUpdateSet(({ ref }) => ({
-              pts: ref('excluded.pts'),
-              accDuration: ref('excluded.accDuration'),
-              ownDuration: ref('excluded.ownDuration'),
-              totalDuration: ref('excluded.totalDuration'),
-              packetCount: ref('excluded.packetCount'),
-              outputFrames: ref('excluded.outputFrames'),
-            })),
-          ),
+          qb
+            .insertInto('asset_keyframe')
+            .values(keyframes)
+            .onConflict((oc) =>
+              oc.column('assetId').doUpdateSet(({ ref }) => ({
+                pts: ref('excluded.pts'),
+                accDuration: ref('excluded.accDuration'),
+                ownDuration: ref('excluded.ownDuration'),
+                totalDuration: ref('excluded.totalDuration'),
+                packetCount: ref('excluded.packetCount'),
+                outputFrames: ref('excluded.outputFrames'),
+              })),
+            ),
         );
       }
 
@@ -256,55 +256,55 @@ export class AssetRepository {
         .values(exif)
         .onConflict((oc) =>
           oc.column('assetId').doUpdateSet((eb) => {
-          const updateLocked = <T extends keyof AssetExifTable>(col: T) => eb.ref(`excluded.${col}`);
-          const skipLocked = <T extends keyof AssetExifTable>(col: T) =>
-            eb
-              .case()
-              .when(sql`${col}`, '=', eb.fn.any('asset_exif.lockedProperties'))
-              .then(eb.ref(`asset_exif.${col}`))
-              .else(eb.ref(`excluded.${col}`))
-              .end();
-          const ref = lockedPropertiesBehavior === 'skip' ? skipLocked : updateLocked;
-          return {
-            ...removeUndefinedKeys(
-              {
-                description: ref('description'),
-                exifImageWidth: ref('exifImageWidth'),
-                exifImageHeight: ref('exifImageHeight'),
-                fileSizeInByte: ref('fileSizeInByte'),
-                orientation: ref('orientation'),
-                dateTimeOriginal: ref('dateTimeOriginal'),
-                modifyDate: ref('modifyDate'),
-                timeZone: ref('timeZone'),
-                latitude: ref('latitude'),
-                longitude: ref('longitude'),
-                projectionType: ref('projectionType'),
-                city: ref('city'),
-                livePhotoCID: ref('livePhotoCID'),
-                autoStackId: ref('autoStackId'),
-                state: ref('state'),
-                country: ref('country'),
-                make: ref('make'),
-                model: ref('model'),
-                lensModel: ref('lensModel'),
-                fNumber: ref('fNumber'),
-                focalLength: ref('focalLength'),
-                iso: ref('iso'),
-                exposureTime: ref('exposureTime'),
-                profileDescription: ref('profileDescription'),
-                colorspace: ref('colorspace'),
-                bitsPerSample: ref('bitsPerSample'),
-                rating: ref('rating'),
-                fps: ref('fps'),
-                tags: ref('tags'),
-                lockedProperties:
-                  lockedPropertiesBehavior === 'append'
-                    ? distinctLocked(eb, exif.lockedProperties ?? null)
-                    : ref('lockedProperties'),
-              },
-              exif,
-            ),
-          };
+            const updateLocked = <T extends keyof AssetExifTable>(col: T) => eb.ref(`excluded.${col}`);
+            const skipLocked = <T extends keyof AssetExifTable>(col: T) =>
+              eb
+                .case()
+                .when(sql`${col}`, '=', eb.fn.any('asset_exif.lockedProperties'))
+                .then(eb.ref(`asset_exif.${col}`))
+                .else(eb.ref(`excluded.${col}`))
+                .end();
+            const ref = lockedPropertiesBehavior === 'skip' ? skipLocked : updateLocked;
+            return {
+              ...removeUndefinedKeys(
+                {
+                  description: ref('description'),
+                  exifImageWidth: ref('exifImageWidth'),
+                  exifImageHeight: ref('exifImageHeight'),
+                  fileSizeInByte: ref('fileSizeInByte'),
+                  orientation: ref('orientation'),
+                  dateTimeOriginal: ref('dateTimeOriginal'),
+                  modifyDate: ref('modifyDate'),
+                  timeZone: ref('timeZone'),
+                  latitude: ref('latitude'),
+                  longitude: ref('longitude'),
+                  projectionType: ref('projectionType'),
+                  city: ref('city'),
+                  livePhotoCID: ref('livePhotoCID'),
+                  autoStackId: ref('autoStackId'),
+                  state: ref('state'),
+                  country: ref('country'),
+                  make: ref('make'),
+                  model: ref('model'),
+                  lensModel: ref('lensModel'),
+                  fNumber: ref('fNumber'),
+                  focalLength: ref('focalLength'),
+                  iso: ref('iso'),
+                  exposureTime: ref('exposureTime'),
+                  profileDescription: ref('profileDescription'),
+                  colorspace: ref('colorspace'),
+                  bitsPerSample: ref('bitsPerSample'),
+                  rating: ref('rating'),
+                  fps: ref('fps'),
+                  tags: ref('tags'),
+                  lockedProperties:
+                    lockedPropertiesBehavior === 'append'
+                      ? distinctLocked(eb, exif.lockedProperties ?? null)
+                      : ref('lockedProperties'),
+                },
+                exif,
+              ),
+            };
           }),
         )
         .execute();
