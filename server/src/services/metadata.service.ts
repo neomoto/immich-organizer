@@ -510,7 +510,7 @@ export class MetadataService extends BaseService {
         <Tags>{
           Description: description,
           ImageDescription: description,
-          DateTimeOriginal: mergeTimeZone(dateTimeOriginal, timeZone)?.toISO(),
+          DateTimeOriginal: dateTimeOriginal === null ? null : mergeTimeZone(dateTimeOriginal, timeZone)?.toISO(),
           GPSLatitude: latitude,
           GPSLongitude: longitude,
           Rating: rating,
