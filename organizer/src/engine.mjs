@@ -462,7 +462,7 @@ export class Engine {
       await this
         .sql`UPDATE assets SET status=${e.quota || previewMissing || attempts < 3 ? "retry" : "failed"},attempts=${e.quota || previewMissing ? row.attempts : attempts},
         error=${e.cmd ? "Media conversion failed" : String(e.message).slice(0, 300)},lease_until=NULL,
-        next_at=now()+${(e.quota ? 3600 : Math.min(3600, 30 * 2 ** attempts)) + " seconds"}::interval
+        next_at=now()+${(e.quota ? 3600 : previewMissing ? 10 : Math.min(3600, 30 * 2 ** attempts)) + " seconds"}::interval
         WHERE owner=${row.owner} AND id=${row.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
     }
     return true;

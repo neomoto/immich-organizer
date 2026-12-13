@@ -14,6 +14,7 @@ import {
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
 import { isEmpty, isUndefined, omitBy } from 'lodash-es';
 import { InjectKysely } from 'nestjs-kysely';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AuthDto } from 'src/dtos/auth.dto.js';
 import { LockableProperty, Stack } from 'src/database.js';
 import { Chunked, ChunkedArray, DummyValue, GenerateSql } from 'src/decorators.js';
@@ -176,6 +177,8 @@ const withBoundingBox = <T>(qb: SelectQueryBuilder<DB, 'asset' | 'asset_exif', T
 
 @Injectable()
 export class AssetRepository {
+  private readonly metadataLocks = new AsyncLocalStorage<Map<string, Kysely<DB>>>();
+
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   @GenerateSql({
@@ -312,18 +315,26 @@ export class AssetRepository {
   }
 
   /**
-   * Serialize EXIF updates and sidecar writes for one asset across all
-   * Immich processes. PostgreSQL advisory locks are held on a dedicated
-   * connection for the complete callback, including the filesystem write in
-   * MetadataService. This prevents an older queued SidecarWrite job from
-   * racing a newer undo and restoring stale GPS/date values.
+   * Serialize EXIF updates, metadata extraction, and sidecar writes for one
+   * asset across all Immich processes. PostgreSQL advisory locks are held on
+   * a dedicated connection for the complete callback, including the filesystem
+   * write in MetadataService. Re-entrant per async context so nested callers
+   * (such as handleMetadataExtraction calling upsertExif) do not self-deadlock.
    */
   async withMetadataLock<T>(assetId: string, callback: (connection: Kysely<DB>) => Promise<T>): Promise<T> {
+    const held = this.metadataLocks.getStore();
+    const existing = held?.get(assetId);
+    if (existing) {
+      return callback(existing);
+    }
+
     return this.db.connection().execute(async (connection) => {
       const key = `immich-organizer-metadata:${assetId}`;
       await sql`SELECT pg_advisory_lock(hashtextextended(${key}, 0))`.execute(connection);
+      const next = new Map(held);
+      next.set(assetId, connection);
       try {
-        return await callback(connection);
+        return await this.metadataLocks.run(next, () => callback(connection));
       } finally {
         await sql`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`.execute(connection);
       }
