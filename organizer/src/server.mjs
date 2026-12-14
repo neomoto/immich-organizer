@@ -394,6 +394,44 @@ async function handle(req) {
       await sql`SELECT status,count(*)::int count FROM assets WHERE owner=${owner} GROUP BY status`;
     const usage =
       await sql`SELECT day,calls FROM usage WHERE owner=${owner} ORDER BY day DESC LIMIT 7`;
+    const recentRows = await sql`
+      SELECT id, status, error, updated_at,
+        result->>'model' AS model,
+        left(result->>'caption', 220) AS caption,
+        result->'location'->>'name' AS location_name,
+        result->'location'->>'latitude' AS latitude,
+        result->'location'->>'longitude' AS longitude,
+        result->'date'->>'start' AS date_start,
+        result->'date'->>'precision' AS date_precision,
+        jsonb_array_length(coalesce(result->'tags', '[]'::jsonb))::int AS tag_count,
+        jsonb_array_length(coalesce(result->'ocr', '[]'::jsonb))::int AS ocr_count,
+        jsonb_array_length(coalesce(result->'objects', '[]'::jsonb))::int AS object_count
+      FROM assets
+      WHERE owner=${owner} AND result IS NOT NULL
+      ORDER BY updated_at DESC
+      LIMIT 12`;
+    const models = await sql`
+      SELECT coalesce(result->>'model', 'unknown') AS model, count(*)::int AS count
+      FROM assets
+      WHERE owner=${owner} AND result IS NOT NULL
+      GROUP BY 1
+      ORDER BY count DESC`;
+    const recent = recentRows.map((row) => ({
+      assetId: row.id,
+      status: row.status,
+      model: row.model || null,
+      caption: row.caption || "",
+      locationName: row.location_name || null,
+      latitude: row.latitude !== null && row.latitude !== undefined ? Number(row.latitude) : null,
+      longitude: row.longitude !== null && row.longitude !== undefined ? Number(row.longitude) : null,
+      dateStart: row.date_start || null,
+      datePrecision: row.date_precision || null,
+      tagCount: Number(row.tag_count || 0),
+      ocrCount: Number(row.ocr_count || 0),
+      objectCount: Number(row.object_count || 0),
+      error: row.error || null,
+      updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+    }));
     return [
       200,
       {
@@ -402,6 +440,8 @@ async function handle(req) {
         settings: o.settings,
         counts,
         usage,
+        models,
+        recent,
         runs: await sql`SELECT id,status,count,error,created_at FROM runs WHERE owner=${owner} ORDER BY created_at DESC LIMIT 10`,
         provider: aiConfig.status(),
       },

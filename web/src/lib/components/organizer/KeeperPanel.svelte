@@ -107,6 +107,22 @@
   const reviewCount = $derived(suggestions.length);
   const incomingActive = $derived(incomingEnabled && settings?.settings.enabled !== false);
   const overviewSuggestions = $derived(suggestions.slice(0, 3));
+  function countFor(statusName: string) {
+    return settings?.counts?.find((item) => item.status === statusName)?.count ?? 0;
+  }
+
+  const runningCount = $derived(countFor('running'));
+  const analyzedCount = $derived(countFor('analyzed'));
+  const pendingCount = $derived(countFor('pending'));
+  const retryCount = $derived(countFor('retry'));
+  const failedCount = $derived(countFor('failed'));
+  const todayCalls = $derived(settings?.usage?.[0]?.calls ?? 0);
+  const activeModelLabel = $derived(settings?.provider?.vision?.model || settings?.provider?.model || 'Not configured');
+  const activeModeLabel = $derived(settings?.provider?.mode || '');
+  const activeEndpointLabel = $derived(settings?.provider?.vision?.endpoint || '');
+  const recentAnalyses = $derived(settings?.recent ?? []);
+  const modelBreakdown = $derived(settings?.models ?? []);
+
   const overviewTasks = $derived.by(() => {
     const rows: OrganizerTask[] = [];
     for (const task of [...attentionTasks, ...activeTasks]) {
@@ -151,11 +167,11 @@
     }
     if (activeTasks.length > 0) {
       const task = activeTasks[0];
-      const percent = progress(task);
+      const percentText = progressLabel(task);
       return {
         key: 'working',
         heading: 'Keeper is working in the background',
-        body: `${labelForOperation(task.operation)} · ${statusLabel(task.status, task.waitReason)}${percent === null ? '' : ` · ${percent}% analyzed`}`,
+        body: `${labelForOperation(task.operation)} · ${statusLabel(task.status, task.waitReason)}${percentText === null ? '' : ` · ${percentText} analyzed`}`,
         primaryLabel: 'View progress',
         run: () => openTaskDetail(task.id),
       };
@@ -359,6 +375,27 @@
       return null;
     }
     return Math.min(100, Math.round(((task.counts?.analyzed || task.analyzed || 0) / known) * 100));
+  }
+
+  function progressLabel(task: OrganizerTask) {
+    const known = task.counts?.discovered || task.discovered || task.requested;
+    if (!known) {
+      return null;
+    }
+    const done = task.counts?.analyzed || task.analyzed || 0;
+    const raw = Math.min(100, (done / known) * 100);
+    if (done > 0 && Math.round(raw) === 0) {
+      return `${raw.toFixed(1)}%`;
+    }
+    return `${Math.round(raw)}%`;
+  }
+
+  function shortModel(model?: string | null) {
+    if (!model) {
+      return '';
+    }
+    const base = model.split('/').pop() || model;
+    return base.split(':', 1)[0] || base;
   }
 
   function formatDate(value?: string | null) {
@@ -811,6 +848,49 @@
           {/if}
         </section>
 
+        <section class="keeper-panel" aria-labelledby="keeper-stats-heading" data-testid="keeper-live-stats">
+          <div class="keeper-section-heading">
+            <h3 id="keeper-stats-heading">Live processing stats</h3>
+            <span class="keeper-muted keeper-stats-provider">
+              Model: <strong>{activeModelLabel}</strong>{activeModeLabel
+                ? ` (${activeModeLabel})`
+                : ''}{activeEndpointLabel ? ` · ${activeEndpointLabel}` : ''}
+            </span>
+          </div>
+          <div class="keeper-stats-grid">
+            <div class="keeper-stat-card" class:keeper-stat-card--active={runningCount > 0}>
+              <span class="keeper-stat-card__label">Running now</span>
+              <strong class="keeper-stat-card__value">{runningCount.toLocaleString()}</strong>
+            </div>
+            <div class="keeper-stat-card">
+              <span class="keeper-stat-card__label">Analyzed</span>
+              <strong class="keeper-stat-card__value">{analyzedCount.toLocaleString()}</strong>
+            </div>
+            <div class="keeper-stat-card">
+              <span class="keeper-stat-card__label">Queued</span>
+              <strong class="keeper-stat-card__value">{pendingCount.toLocaleString()}</strong>
+              {#if retryCount > 0 || failedCount > 0}
+                <span class="keeper-stat-card__sub"
+                  >{retryCount > 0 ? `${retryCount} retry` : ''}{retryCount > 0 && failedCount > 0
+                    ? ' · '
+                    : ''}{failedCount > 0 ? `${failedCount} failed` : ''}</span
+                >
+              {/if}
+            </div>
+            <div class="keeper-stat-card">
+              <span class="keeper-stat-card__label">Model calls today</span>
+              <strong class="keeper-stat-card__value">{todayCalls.toLocaleString()}</strong>
+            </div>
+          </div>
+          {#if modelBreakdown.length > 0}
+            <p class="keeper-muted keeper-stats-breakdown">
+              Processed by model: {modelBreakdown
+                .map((item) => `${shortModel(item.model)} (${item.count.toLocaleString()})`)
+                .join(' · ')}
+            </p>
+          {/if}
+        </section>
+
         <div class="keeper-overview-grid">
           <section class="keeper-panel" aria-labelledby="keeper-preview-heading">
             <div class="keeper-section-heading">
@@ -869,7 +949,7 @@
             </div>
             {#if overviewTasks.length > 0}
               <div class="keeper-task-rows">
-                {#each overviewTasks as task (task.id)}{const percent = $derived(progress(task))}
+                {#each overviewTasks as task (task.id)}{const percentText = $derived(progressLabel(task))}
                   <button
                     type="button"
                     class="keeper-task-row__main keeper-task-row--compact"
@@ -877,7 +957,7 @@
                   >
                     <span class="keeper-task-row__title">{labelForOperation(task.operation)}</span>
                     <span class="keeper-task-row__status">
-                      {statusLabel(task.status, task.waitReason)}{percent === null ? '' : ` · ${percent}%`}
+                      {statusLabel(task.status, task.waitReason)}{percentText === null ? '' : ` · ${percentText}`}
                     </span>
                     {#if task.status === 'failed' && task.error}
                       <span class="keeper-task-row__counts">{task.error}</span>
@@ -895,6 +975,66 @@
             {/if}
           </section>
         </div>
+
+        <section
+          class="keeper-panel"
+          aria-labelledby="keeper-recent-analyses-heading"
+          data-testid="keeper-recent-analyses"
+        >
+          <div class="keeper-section-heading">
+            <h3 id="keeper-recent-analyses-heading">Recently processed photos</h3>
+            {#if recentAnalyses.length > 0}
+              <span class="keeper-muted">{recentAnalyses.length} latest results</span>
+            {/if}
+          </div>
+          {#if recentAnalyses.length > 0}
+            <div class="keeper-recent-grid">
+              {#each recentAnalyses as item (item.assetId)}
+                <a class="keeper-recent-card" href={`/photos/${item.assetId}`}>
+                  <span class="keeper-recent-card__photo">
+                    {#if failedThumbnails[`recent:${item.assetId}`]}
+                      <span class="keeper-photo-fallback">No preview</span>
+                    {:else}
+                      <img
+                        src={`/api/assets/${item.assetId}/thumbnail?size=thumbnail`}
+                        alt=""
+                        loading="lazy"
+                        onerror={() => (failedThumbnails = { ...failedThumbnails, [`recent:${item.assetId}`]: true })}
+                      />
+                    {/if}
+                  </span>
+                  <span class="keeper-recent-card__body">
+                    <span class="keeper-recent-card__caption">{item.caption || 'No caption returned'}</span>
+                    <span class="keeper-recent-card__chips">
+                      {#if item.locationName}
+                        <span class="keeper-chip">
+                          {item.locationName}{#if typeof item.latitude === 'number' && typeof item.longitude === 'number'}
+                            ({item.latitude.toFixed(3)}, {item.longitude.toFixed(3)}){/if}
+                        </span>
+                      {/if}
+                      {#if item.dateStart}
+                        <span class="keeper-chip">{item.dateStart}</span>
+                      {/if}
+                      <span class="keeper-chip">{item.tagCount} tags</span>
+                      {#if item.ocrCount > 0}
+                        <span class="keeper-chip">{item.ocrCount} OCR</span>
+                      {/if}
+                      {#if item.model}
+                        <span class="keeper-chip">{shortModel(item.model)}</span>
+                      {/if}
+                      <span class="keeper-chip">{item.status} · {formatDate(item.updatedAt)}</span>
+                    </span>
+                    {#if item.error}
+                      <span class="keeper-recent-card__error">{item.error}</span>
+                    {/if}
+                  </span>
+                </a>
+              {/each}
+            </div>
+          {:else if hasLoadedOnce}
+            <p class="keeper-muted keeper-panel__empty">No photos have finished analysis yet.</p>
+          {/if}
+        </section>
 
         <section class="keeper-recent" aria-labelledby="keeper-recent-heading">
           <div class="keeper-section-heading">
@@ -1191,14 +1331,16 @@
           </section>
         {/if}
         <div class="keeper-task-list">
-          {#each visibleTasks as task (task.id)}{const percent = $derived(progress(task))}
+          {#each visibleTasks as task (task.id)}{const percent = $derived(progress(task))}{const percentText = $derived(
+              progressLabel(task),
+            )}
             <article class:keeper-task--selected={selectedTaskId === task.id} class="keeper-task-row">
               <button type="button" class="keeper-task-row__main" onclick={() => void selectTask(task.id)}
                 ><span class="keeper-task-row__title">{labelForOperation(task.operation)}</span><span
                   class="keeper-task-row__scope">{scopeLabel(task.scope)} · fixed when started</span
                 ><span class="keeper-task-row__status"
-                  >{statusLabel(task.status, task.waitReason)} {percent === null ? '' : `· ${percent}%`}</span
-                >{#if percent !== null}<span class="keeper-progress" aria-label={`${percent}% analyzed`}
+                  >{statusLabel(task.status, task.waitReason)} {percentText === null ? '' : `· ${percentText}`}</span
+                >{#if percent !== null}<span class="keeper-progress" aria-label={`${percentText} analyzed`}
                     ><span style={`width:${percent}%`}></span></span
                   >{/if}<span class="keeper-task-row__counts"
                   >{task.analyzed || task.counts.analyzed} of {task.discovered ||
@@ -2167,5 +2309,97 @@
     .keeper-preview-row {
       min-height: 2.75rem;
     }
+  }
+  .keeper-stats-provider,
+  .keeper-stats-breakdown {
+    font-size: 0.82rem;
+    margin: 0;
+  }
+  .keeper-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    gap: 0.65rem;
+  }
+  .keeper-stat-card {
+    display: grid;
+    gap: 0.2rem;
+    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
+    border-radius: 0.65rem;
+    padding: 0.7rem 0.85rem;
+  }
+  .keeper-stat-card--active {
+    border-color: var(--family-sage, var(--immich-primary));
+    background: color-mix(in srgb, var(--family-sage, var(--immich-primary)) 8%, transparent);
+  }
+  .keeper-stat-card__label {
+    color: var(--family-ink-muted, color-mix(in srgb, currentColor 65%, transparent));
+    font-size: 0.75rem;
+  }
+  .keeper-stat-card__value {
+    font-size: 1.35rem;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+  .keeper-stat-card__sub {
+    color: var(--family-ink-muted, color-mix(in srgb, currentColor 65%, transparent));
+    font-size: 0.75rem;
+  }
+
+  .keeper-recent-grid {
+    display: grid;
+    gap: 0.6rem;
+  }
+  .keeper-recent-card {
+    display: grid;
+    grid-template-columns: 4rem minmax(0, 1fr);
+    align-items: start;
+    gap: 0.8rem;
+    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
+    border-radius: 0.65rem;
+    padding: 0.6rem;
+    color: inherit;
+    text-decoration: none;
+  }
+  .keeper-recent-card:hover {
+    border-color: var(--family-sage, var(--immich-primary));
+  }
+  .keeper-recent-card__photo {
+    display: grid;
+    place-items: center;
+    width: 4rem;
+    height: 4rem;
+    overflow: hidden;
+    border-radius: 0.45rem;
+    background: var(--family-muted, color-mix(in srgb, currentColor 8%, transparent));
+  }
+  .keeper-recent-card__photo img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .keeper-recent-card__body {
+    display: grid;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+  .keeper-recent-card__caption {
+    font-size: 0.88rem;
+    line-height: 1.35;
+  }
+  .keeper-recent-card__chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+  .keeper-chip {
+    border: 1px solid var(--family-border, color-mix(in srgb, currentColor 15%, transparent));
+    border-radius: 999px;
+    padding: 0.12rem 0.5rem;
+    color: var(--family-ink-muted, color-mix(in srgb, currentColor 70%, transparent));
+    font-size: 0.73rem;
+  }
+  .keeper-recent-card__error {
+    color: #b42318;
+    font-size: 0.75rem;
   }
 </style>

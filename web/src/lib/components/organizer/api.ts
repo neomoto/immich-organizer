@@ -49,13 +49,38 @@ export interface Run {
   error?: string;
   created_at: string;
 }
+export interface RecentAnalysis {
+  assetId: string;
+  status: string;
+  model?: string | null;
+  caption: string;
+  locationName?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  dateStart?: string | null;
+  datePrecision?: string | null;
+  tagCount: number;
+  ocrCount: number;
+  objectCount: number;
+  error?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface OrganizerStatus {
   connected: boolean;
   settings: Record<string, boolean | number | string>;
   counts: { status: string; count: number }[];
   usage: { day: string; calls: number }[];
+  models?: { model: string; count: number }[];
+  recent?: RecentAnalysis[];
   runs: Run[];
-  provider: { model: string; configured: boolean };
+  provider: {
+    model: string;
+    configured: boolean;
+    mode?: string;
+    vision?: { model?: string; endpoint?: string; transport?: string; configured?: boolean; failure?: string | null };
+    text?: { model?: string; endpoint?: string; configured?: boolean; failure?: string | null };
+  };
 }
 export interface Change {
   id: string;

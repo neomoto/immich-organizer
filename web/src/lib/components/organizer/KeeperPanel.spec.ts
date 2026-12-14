@@ -129,4 +129,56 @@ describe('KeeperPanel', () => {
     // The structured workspace stays rendered so the error is actionable.
     expect(view.container.querySelector('.keeper-workspace')).not.toBeNull();
   });
+
+  it('shows live processing stats and recently processed photo results from status', async () => {
+    vi.mocked(organizer).mockResolvedValue({
+      ...status,
+      counts: [
+        { status: 'running', count: 2 },
+        { status: 'analyzed', count: 127 },
+        { status: 'pending', count: 25_917 },
+      ],
+      usage: [{ day: '2026-12-13', calls: 42 }],
+      models: [{ model: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M', count: 9 }],
+      recent: [
+        {
+          assetId: 'asset-qwen-1',
+          status: 'analyzed',
+          model: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M',
+          caption: 'California sea lions resting on wooden docks at Pier 39',
+          locationName: 'Pier 39, San Francisco',
+          latitude: 37.81,
+          longitude: -122.411,
+          dateStart: '2026-06-08',
+          datePrecision: 'day',
+          tagCount: 16,
+          ocrCount: 2,
+          objectCount: 5,
+          updatedAt: '2026-12-14T04:45:00.000Z',
+        },
+      ],
+      provider: {
+        mode: 'direct',
+        model: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M',
+        configured: true,
+        vision: {
+          model: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M',
+          endpoint: 'http://192.168.1.191:8000/v1',
+          transport: 'http',
+          configured: true,
+          failure: null,
+        },
+      },
+    });
+    const view = await render(KeeperPanel);
+    const stats = view.getByTestId('keeper-live-stats');
+    const recent = view.getByTestId('keeper-recent-analyses');
+    await expect.element(stats).toBeInTheDocument();
+    await expect.element(recent).toBeInTheDocument();
+    expect(stats.element().textContent).toContain('unsloth/Qwen4-35B-A3B-GGUF');
+    expect(stats.element().textContent).toContain('127');
+    expect(recent.element().textContent).toContain('California sea lions resting');
+    expect(recent.element().textContent).toContain('Pier 39, San Francisco');
+    expect(recent.element().textContent).toContain('16 tags');
+  });
 });
