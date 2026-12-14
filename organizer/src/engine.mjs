@@ -15,11 +15,36 @@ import {
   corroboratedDay,
   withinPermittedHours,
 } from "./policy.mjs";
-import { analyze, lookupPlace, PROMPT, PROMPT_VERSION } from "./vision.mjs";
+import { analyze, analyzeBatch, lookupPlace, PROMPT, PROMPT_VERSION } from "./vision.mjs";
 import { embedImage } from "./embedding.mjs";
 import { claimEmbedding, completeEmbedding, failEmbedding } from "./store.mjs";
 import { withProviderCall } from "./keeper/provider.mjs";
 const exec = promisify(execFile);
+
+function hasVerifiedGps(asset, row) {
+  const lat = asset?.exifInfo?.latitude;
+  const lon = asset?.exifInfo?.longitude;
+  return lat !== null && lat !== undefined && lon !== null && lon !== undefined
+    && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon))
+    && !row?.facts?.suspectLocation;
+}
+
+function hasVerifiedDate(asset, row) {
+  return Boolean((row?.provenance?.verified && row?.provenance?.captureDate) || asset?.exifInfo?.dateTimeOriginal)
+    && !row?.facts?.suspectDate;
+}
+
+function needsDeepAnalysis(asset, row) {
+  const filename = String(asset?.originalFileName || row?.provenance?.filename || "");
+  const docLike = /\b(scan|doc|receipt|screenshot)\b/iu.test(filename);
+  return !hasVerifiedGps(asset, row) || !hasVerifiedDate(asset, row) || Boolean(row?.facts?.note) || docLike;
+}
+
+function adaptiveEffort(configuredEffort, deep) {
+  if (!configuredEffort || deep) return configuredEffort;
+  if (configuredEffort === "xhigh" || configuredEffort === "high") return "medium";
+  return configuredEffort;
+}
 
 export class Engine {
   constructor(sql, box, config) {
@@ -153,7 +178,8 @@ export class Engine {
   async modelCall(o, send, signal) {
     return withProviderCall(this.sql, o, this.config.timeZone || "UTC", send, signal);
   }
-  async images(o, a) {
+  async images(o, a, options = {}) {
+    const { includeDetails = true, maxDimension = 1536 } = options;
     const directory = await mkdtemp(join(tmpdir(), "organizer-"));
     try {
       if (a.type !== "VIDEO" || a.livePhotoVideoId) {
@@ -175,7 +201,7 @@ export class Engine {
             "-i",
             input,
             "-vf",
-            "scale='min(1536,iw)':'min(1536,ih)':force_original_aspect_ratio=decrease",
+            `scale='min(${maxDimension},iw)':'min(${maxDimension},ih)':force_original_aspect_ratio=decrease`,
             "-frames:v",
             "1",
             output,
@@ -183,12 +209,13 @@ export class Engine {
           { timeout: 60000 },
         );
         const images = [{ url: "data:image/jpeg;base64," + (await readFile(output)).toString("base64"), label: { role: "target", assetId: a.id } }];
+        if (!includeDetails) return images;
         const details = async (source, resolutionSource) => {
           const result = [];
           for (let index = 0; index < 2; index++) {
             const crop = join(directory, `crop-${resolutionSource}-${index}.jpg`);
             await exec("ffmpeg", ["-v", "error", "-threads", "1", "-max_alloc", "268435456", "-i", source, "-vf",
-              `crop=iw/2:ih:${index}*iw/2:0,scale='min(1536,iw)':'min(1536,ih)':force_original_aspect_ratio=decrease`,
+              `crop=iw/2:ih:${index}*iw/2:0,scale='min(${maxDimension},iw)':'min(${maxDimension},ih)':force_original_aspect_ratio=decrease`,
               "-frames:v", "1", crop], { timeout: 60000 });
             result.push({ url: "data:image/jpeg;base64," + (await readFile(crop)).toString("base64"), label: { role: "target-detail", assetId: a.id, half: index ? "right" : "left", resolutionSource } });
           }
@@ -343,6 +370,76 @@ export class Engine {
       videoDuration: a.duration,
     };
   }
+  async persistObservation(o, row, a, context, result, leaseToken) {
+    const facts = { ...row.facts };
+    const inferredDay = corroboratedDay(
+      row.provenance,
+      context.neighbors.map((n) => n.source),
+      result.date,
+    );
+    if (inferredDay && !facts.captureDay) {
+      facts.captureDay = inferredDay;
+      facts.suspectDate =
+        row.provenance.verified &&
+        !row.provenance.captureDate &&
+        row.provenance.fileModifiedAt?.slice(0, 10) ===
+          (a.exifInfo?.dateTimeOriginal || a.fileCreatedAt || "").slice(
+            0,
+            10,
+          );
+    }
+    const p = propose(a, result, {
+      original: row.provenance,
+      facts,
+      locks: row.locks,
+      settings: o.settings,
+    });
+    const saved = await this
+      .sql`UPDATE assets SET result=${this.sql.json(result)},proposal=${this.sql.json(p)},updated_at=now()
+      WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken} RETURNING id`;
+    if (!saved.length) return true;
+    // Analysis may run for incoming content, but canonical metadata,
+    // native tags, albums, dates, and coordinates remain review actions.
+    // The structured suggestion route owns the explicit CAS-protected
+    // acceptance flow; the legacy automatic switch cannot bypass it.
+    await this
+      .sql`UPDATE assets SET status='analyzed',error=NULL,lease_until=NULL WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
+    return true;
+  }
+
+  async markRetryOrFailed(row, leaseToken, e) {
+    const previewMissing = /thumbnail.*HTTP (404|409|425|503)/.test(e.message);
+    const attempts = row.attempts + 1;
+    await this
+      .sql`UPDATE assets SET status=${e.quota || previewMissing || attempts < 3 ? "retry" : "failed"},attempts=${e.quota || previewMissing ? row.attempts : attempts},
+      error=${e.cmd ? "Media conversion failed" : String(e.message).slice(0, 300)},lease_until=NULL,
+      next_at=now()+${(e.quota ? 3600 : previewMissing ? 10 : Math.min(3600, 30 * 2 ** attempts)) + " seconds"}::interval
+      WHERE owner=${row.owner} AND id=${row.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
+  }
+
+  async releaseClaimedRow(row, leaseToken) {
+    await this.sql`UPDATE assets SET status='pending',lease_until=NULL,lease_token=NULL,next_at=now()
+      WHERE owner=${row.owner} AND id=${row.id} AND lease_token=${leaseToken}`;
+  }
+
+  async claimBatchPeers(ownerId, excludeId, extraLimit, leaseToken) {
+    if (extraLimit < 1) return [];
+    return this.sql`WITH candidate AS (
+      SELECT a.owner, a.id FROM assets a
+      WHERE a.owner=${ownerId} AND a.id<>${excludeId}
+        AND a.status='pending' AND a.next_at<=now()
+        AND a.result IS NULL AND a.attempts=0
+        AND coalesce(a.facts, '{}'::jsonb)='{}'::jsonb
+        AND a.snapshot->>'type'='IMAGE'
+        AND (a.snapshot->'exifInfo'->>'latitude') IS NOT NULL
+        AND (a.snapshot->'exifInfo'->>'longitude') IS NOT NULL
+        AND (a.snapshot->'exifInfo'->>'dateTimeOriginal') IS NOT NULL
+      ORDER BY a.next_at FOR UPDATE OF a SKIP LOCKED LIMIT ${extraLimit}
+    )
+    UPDATE assets AS target SET status='running', lease_token=${leaseToken}, lease_until=now()+interval '15 minutes'
+    FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING target.*`;
+  }
+
   async work(ownerId = null) {
     const leaseToken = randomUUID();
     const [row] = await this
@@ -356,19 +453,105 @@ export class Engine {
       UPDATE assets AS target SET status='running', lease_token=${leaseToken}, lease_until=now()+interval '15 minutes'
       FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING *`;
     if (!row) return false;
+    let extraRows = [];
     try {
       const o = await this.owner(row.owner);
       // Automation only spends model calls inside the owner's permitted
       // window. Release the claim untouched and re-check when the window
       // may have opened; this gates both the queue and Keeper task engine.
       if (!withinPermittedHours(o.settings, new Date(), this.config.timeZone)) {
-        await this.sql`UPDATE assets SET status='pending',lease_until=NULL,lease_token=NULL,
-          next_at=now()+interval '5 minutes' WHERE owner=${row.owner} AND id=${row.id} AND lease_token=${leaseToken}`;
+        await this.releaseClaimedRow(row, leaseToken);
         return true;
       }
       const a = await this.asset(o, row.id);
       let result = row.result;
       const context = await this.context(o, row, a);
+      const gpsVerified = hasVerifiedGps(a, row);
+      const dateVerified = hasVerifiedDate(a, row);
+      const deep = needsDeepAnalysis(a, row);
+      const batchLimit = this.config.aiProvider === "zai-coding-plan" ? 1 : Number(this.config.vision?.batchSize || 1);
+
+      // Multi-photo batching fast path for already-geotagged IMAGE assets.
+      if (!result && a.type === "IMAGE" && !deep && batchLimit > 1 && this.config.vision?.key) {
+        extraRows = await this.claimBatchPeers(o.id, a.id, batchLimit - 1, leaseToken);
+        if (extraRows.length > 0) {
+          const candidates = [{ row, asset: a, context }];
+          for (const peerRow of extraRows) {
+            try {
+              const peerAsset = await this.asset(o, peerRow.id);
+              const peerContext = await this.context(o, peerRow, peerAsset);
+              if (peerAsset.type !== "IMAGE" || needsDeepAnalysis(peerAsset, peerRow)) {
+                await this.releaseClaimedRow(peerRow, leaseToken);
+              } else {
+                candidates.push({ row: peerRow, asset: peerAsset, context: peerContext });
+              }
+            } catch (peerErr) {
+              await this.markRetryOrFailed(peerRow, leaseToken, peerErr);
+            }
+          }
+          if (candidates.length >= 2) {
+            const batchItems = [];
+            for (const entry of candidates) {
+              try {
+                const [preview] = await this.images(o, entry.asset, { includeDetails: false, maxDimension: 1024 });
+                if (!preview?.url) throw Error("Preview unavailable");
+                batchItems.push({ ...entry, imageUrl: preview.url });
+              } catch (imgErr) {
+                if (entry.row.id === row.id) {
+                  for (const other of candidates) {
+                    if (other.row.id !== row.id) await this.releaseClaimedRow(other.row, leaseToken);
+                  }
+                  throw imgErr;
+                }
+                await this.markRetryOrFailed(entry.row, leaseToken, imgErr);
+              }
+            }
+            if (batchItems.length >= 2) {
+              const batchConfig = {
+                ...this.config.vision,
+                reasoningEffort: adaptiveEffort(this.config.vision.reasoningEffort, false),
+              };
+              let observations;
+              try {
+                observations = await this.modelCall(o, (signal) => analyzeBatch(
+                  batchItems.map((item) => ({ assetId: item.asset.id, context: item.context, imageUrl: item.imageUrl })),
+                  batchConfig,
+                  fetch,
+                  signal,
+                ));
+              } catch (batchErr) {
+                for (const item of batchItems) {
+                  if (item.row.id !== row.id) await this.releaseClaimedRow(item.row, leaseToken);
+                }
+                throw batchErr;
+              }
+              let primaryHandled = false;
+              for (const item of batchItems) {
+                const obs = observations.get(item.asset.id);
+                if (obs) {
+                  obs.model = this.config.vision.model;
+                  obs.promptVersion = PROMPT_VERSION;
+                  obs.contextHash = digest(item.context);
+                  await this.persistObservation(o, item.row, item.asset, item.context, obs, leaseToken);
+                  if (item.row.id === row.id) primaryHandled = true;
+                } else if (item.row.id !== row.id) {
+                  await this.releaseClaimedRow(item.row, leaseToken);
+                }
+              }
+              if (primaryHandled) return true;
+              extraRows = [];
+            } else {
+              for (const item of batchItems) {
+                if (item.row.id !== row.id) await this.releaseClaimedRow(item.row, leaseToken);
+              }
+              extraRows = [];
+            }
+          } else {
+            extraRows = [];
+          }
+        }
+      }
+
       if (!result) {
         if (this.config.aiProvider === "zai-coding-plan") {
           if (!this.config.visionMcpProvider?.key) {
@@ -379,20 +562,29 @@ export class Engine {
           throw Error("Configure VISION_API_KEY before analysis");
         }
         let images;
+        const pass1Config = {
+          ...this.config.vision,
+          reasoningEffort: adaptiveEffort(this.config.vision.reasoningEffort, deep),
+        };
         if (this.config.aiProvider === "zai-coding-plan") {
           result = await this.visionMcpCall(o, a, context);
         } else {
-          images = await this.images(o, a);
-          // Nearest independent source neighbors provide actual visual context.
-          for (const neighbor of context.neighbors.filter(n => n.source.verified && n.source.captureDate).slice(0, 2)) {
-            try {
-              const peer = await this.asset(o, neighbor.id);
-              if (peer.type === "VIDEO") continue;
-              const [image] = await this.images(o, peer);
-              images.push({ ...image, label: { role: "neighbor", assetId: peer.id, source: neighbor.source } });
-            } catch { neighbor.previewUnavailable = true; }
+          images = await this.images(o, a, {
+            includeDetails: false,
+            maxDimension: deep ? 1280 : 1024,
+          });
+          // Attach 1 independent neighbor frame only when capture date is missing.
+          if (!dateVerified) {
+            for (const neighbor of context.neighbors.filter(n => n.source.verified && n.source.captureDate).slice(0, 1)) {
+              try {
+                const peer = await this.asset(o, neighbor.id);
+                if (peer.type === "VIDEO") continue;
+                const [image] = await this.images(o, peer, { includeDetails: false, maxDimension: 768 });
+                images.push({ ...image, label: { role: "neighbor", assetId: peer.id, source: neighbor.source } });
+              } catch { neighbor.previewUnavailable = true; }
+            }
           }
-          result = await this.modelCall(o, (signal) => analyze(images, context, this.config.vision, fetch, signal));
+          result = await this.modelCall(o, (signal) => analyze(images, context, pass1Config, fetch, signal));
         }
         result.model = this.config.vision.model;
         result.promptVersion = PROMPT_VERSION;
@@ -401,7 +593,7 @@ export class Engine {
         const checkpoint = await this.sql`UPDATE assets SET result=${this.sql.json(result)}
           WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken} RETURNING id`;
         if (!checkpoint.length) return true;
-        if (o.settings.webLookup && result.location?.name) {
+        if (o.settings.webLookup && result.location?.name && !gpsVerified) {
           const sources = await lookupPlace(result.location.name).catch(
             () => [],
           );
@@ -409,10 +601,14 @@ export class Engine {
             if (this.config.aiProvider === "zai-coding-plan") {
               result = await this.visionMcpCall(o, a, { ...context, preliminary: result, webEvidence: sources });
             } else {
+              const pass2Config = {
+                ...this.config.vision,
+                reasoningEffort: adaptiveEffort(this.config.vision.reasoningEffort, false),
+              };
               result = await this.modelCall(o, (signal) => analyze(
-                images,
+                [],
                 { ...context, preliminary: result, webEvidence: sources },
-                this.config.vision,
+                pass2Config,
                 fetch,
                 signal,
               ));
@@ -424,47 +620,12 @@ export class Engine {
         result.promptVersion = PROMPT_VERSION;
         result.contextHash = digest(context);
       }
-      const facts = { ...row.facts };
-      const inferredDay = corroboratedDay(
-        row.provenance,
-        context.neighbors.map((n) => n.source),
-        result.date,
-      );
-      if (inferredDay && !facts.captureDay) {
-        facts.captureDay = inferredDay;
-        facts.suspectDate =
-          row.provenance.verified &&
-          !row.provenance.captureDate &&
-          row.provenance.fileModifiedAt?.slice(0, 10) ===
-            (a.exifInfo?.dateTimeOriginal || a.fileCreatedAt || "").slice(
-              0,
-              10,
-            );
-      }
-      const p = propose(a, result, {
-        original: row.provenance,
-        facts,
-        locks: row.locks,
-        settings: o.settings,
-      });
-      const saved=await this
-        .sql`UPDATE assets SET result=${this.sql.json(result)},proposal=${this.sql.json(p)},updated_at=now()
-        WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken} RETURNING id`;
-      if(!saved.length)return true;
-      // Analysis may run for incoming content, but canonical metadata,
-      // native tags, albums, dates, and coordinates remain review actions.
-      // The structured suggestion route owns the explicit CAS-protected
-      // acceptance flow; the legacy automatic switch cannot bypass it.
-      await this
-        .sql`UPDATE assets SET status='analyzed',error=NULL,lease_until=NULL WHERE owner=${o.id} AND id=${a.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
+      await this.persistObservation(o, row, a, context, result, leaseToken);
     } catch (e) {
-      const previewMissing = /thumbnail.*HTTP (404|409|425|503)/.test(e.message);
-      const attempts = row.attempts + 1;
-      await this
-        .sql`UPDATE assets SET status=${e.quota || previewMissing || attempts < 3 ? "retry" : "failed"},attempts=${e.quota || previewMissing ? row.attempts : attempts},
-        error=${e.cmd ? "Media conversion failed" : String(e.message).slice(0, 300)},lease_until=NULL,
-        next_at=now()+${(e.quota ? 3600 : previewMissing ? 10 : Math.min(3600, 30 * 2 ** attempts)) + " seconds"}::interval
-        WHERE owner=${row.owner} AND id=${row.id} AND revision=${row.revision} AND lease_token=${leaseToken}`;
+      for (const extra of extraRows) {
+        await this.releaseClaimedRow(extra, leaseToken).catch(() => {});
+      }
+      await this.markRetryOrFailed(row, leaseToken, e);
     }
     return true;
   }

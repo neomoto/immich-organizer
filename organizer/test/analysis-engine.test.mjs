@@ -187,3 +187,168 @@ test("direct webLookup runs pass-2 refinement with modelCall signal and records 
   const checkpoint = queries.filter((q) => q.query.includes("UPDATE assets SET result=") && q.query.includes("proposal=")).at(-1);
   assert.equal(checkpoint.values[0].webSources[0].url, "https://en.wikipedia.org/wiki/Pier_39");
 });
+
+test("single-image mode skips original download and detail crops when includeDetails is false", async () => {
+  const run = promisify(execFile);
+  const { stdout } = await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=320x240", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"], { encoding: "buffer" });
+  const calls = [];
+  const engine = new Engine({}, {}, {});
+  engine.api = async (_, path) => {
+    calls.push(path);
+    if (path.endsWith("/original")) assert.fail("includeDetails:false must not fetch /original");
+    return { bytes: stdout };
+  };
+  const images = await engine.images({}, { id: "fixture", type: "IMAGE" }, { includeDetails: false, maxDimension: 1024 });
+  assert.equal(images.length, 1);
+  assert.equal(images[0].label.role, "target");
+  assert.deepEqual(calls, ["/assets/fixture/thumbnail?size=preview"]);
+});
+
+test("verified GPS uses medium reasoning and skips webLookup pass-2 while missing GPS keeps xhigh and text-only webLookup", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const target = String(url);
+    if (target.startsWith("https://en.wikipedia.org/w/api.php")) {
+      return new Response(JSON.stringify({
+        query: { pages: { 1: { title: "Pier 39", fullurl: "https://en.wikipedia.org/wiki/Pier_39", extract: "Pier 39", coordinates: [] } } },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    return new Response(JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            caption: "Pier 39 view",
+            objects: ["dock"],
+            activities: [],
+            tags: ["sf"],
+            ocr: [],
+            category: "photo",
+            evidence: [{ id: "e1", kind: "visual", text: "Wooden pier" }],
+            date: null,
+            location: { name: "Pier 39", latitude: 37.81, longitude: -122.41, precision: "venue", kind: "capture", confidence: "high", evidenceIds: ["e1"] },
+            event: null,
+          }),
+        },
+      }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+
+  const { sql } = harness((q) => (q.includes("RETURNING *") && !q.includes("UPDATE assets SET result="))
+    ? [{ ...row, attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } }]
+    : q.includes("UPDATE assets SET result=") ? [{ id: row.id }] : []);
+  const engine = new Engine(sql, {}, {
+    aiProvider: "direct",
+    vision: { key: "fake", base: "http://qwen.test/v1", model: "qwen4", reasoningEffort: "xhigh", batchSize: 1 },
+  });
+  engine.owner = async () => ({ id: "owner", settings: { enabled: true, webLookup: true } });
+  engine.context = async () => ({ neighbors: [] });
+  engine.images = async () => [{ label: { role: "target" }, url: "data:image/jpeg;base64,AAAA" }];
+  engine.modelCall = async (_owner, send) => send(new AbortController().signal);
+
+  // Case 1: photo WITH verified EXIF GPS -> 1 pass, reasoning_effort downshifted to "medium".
+  engine.asset = async () => ({
+    id: "asset",
+    type: "IMAGE",
+    originalFileName: "IMG_1001.jpg",
+    exifInfo: { latitude: 37.81, longitude: -122.41, dateTimeOriginal: "2026-06-08T12:00:00Z" },
+  });
+  await engine.work();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].reasoning_effort, "medium");
+
+  // Case 2: photo WITHOUT GPS -> pass 1 with "xhigh" + image, pass 2 text-only with "medium" and NO images.
+  requests.length = 0;
+  engine.asset = async () => ({
+    id: "asset",
+    type: "IMAGE",
+    originalFileName: "IMG_1002.jpg",
+    exifInfo: { dateTimeOriginal: "2026-06-08T12:00:00Z" },
+  });
+  await engine.work();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].reasoning_effort, "xhigh");
+  assert.ok(requests[0].messages[1].content.some((part) => part.type === "image_url"));
+  assert.equal(requests[1].reasoning_effort, "medium");
+  assert.equal(requests[1].messages[1].content.some((part) => part.type === "image_url"), false);
+});
+
+test("multi-photo batching processes multiple geotagged images in one completion and releases missing entries", async (t) => {
+  const row1 = { ...row, id: "asset-1", attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } };
+  const row2 = { ...row, id: "asset-2", attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } };
+  const row3 = { ...row, id: "asset-3", attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } };
+  let completions = 0;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    completions += 1;
+    const body = JSON.parse(init.body);
+    assert.equal(body.reasoning_effort, "medium");
+    return new Response(JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            results: [
+              {
+                assetId: "asset-1",
+                caption: "Beach sunrise",
+                objects: ["ocean"],
+                activities: [],
+                tags: ["beach"],
+                ocr: [],
+                category: "photo",
+                evidence: [{ id: "e1", kind: "visual", text: "Sunrise over water" }],
+                date: null,
+                location: null,
+                event: null,
+              },
+              {
+                assetId: "asset-2",
+                caption: "Mountain trail",
+                objects: ["mountain"],
+                activities: ["hiking"],
+                tags: ["hike"],
+                ocr: [],
+                category: "photo",
+                evidence: [{ id: "e1", kind: "visual", text: "Dirt path up hill" }],
+                date: null,
+                location: null,
+                event: null,
+              },
+              // asset-3 intentionally omitted to verify clean release back to pending.
+            ],
+          }),
+        },
+      }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+
+  const released = [];
+  const analyzed = [];
+  const { sql } = harness((q, values) => {
+    if (q.includes("RETURNING *")) return [row1];
+    if (q.includes("RETURNING target.*")) return [row2, row3];
+    if (q.includes("UPDATE assets SET status='pending'")) released.push(values.at(-2));
+    if (q.includes("UPDATE assets SET status='analyzed'")) analyzed.push(values[1]);
+    if (q.includes("UPDATE assets SET result=")) return [{ id: values[2] }];
+    return [];
+  });
+  const engine = new Engine(sql, {}, {
+    aiProvider: "direct",
+    vision: { key: "fake", base: "http://qwen.test/v1", model: "qwen4", reasoningEffort: "xhigh", batchSize: 4 },
+  });
+  engine.owner = async () => ({ id: "owner", settings: { enabled: true } });
+  engine.asset = async (_o, id) => ({
+    id,
+    type: "IMAGE",
+    originalFileName: `${id}.jpg`,
+    exifInfo: { latitude: 40.7, longitude: -74.0, dateTimeOriginal: "2026-06-08T12:00:00Z" },
+  });
+  engine.context = async (_o, _row, asset) => ({ assetId: asset.id, neighbors: [] });
+  engine.images = async (_o, asset) => [{ label: { role: "target", assetId: asset.id }, url: "data:image/jpeg;base64,AAAA" }];
+  engine.modelCall = async (_owner, send) => send(new AbortController().signal);
+
+  assert.equal(await engine.work(), true);
+  assert.equal(completions, 1);
+  assert.deepEqual(analyzed, ["asset-1", "asset-2"]);
+  assert.deepEqual(released, ["asset-3"]);
+});

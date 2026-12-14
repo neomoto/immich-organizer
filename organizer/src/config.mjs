@@ -9,6 +9,7 @@ export const DEFAULT_DIRECT_MODEL = "glm-5v-turbo";
 export const MCP_MODEL_LABEL = "zai-mcp-server@0.1.5 (bundled model)";
 export const DEFAULT_VISION_MAX_TOKENS = 16_384;
 export const DEFAULT_VISION_TIMEOUT_MS = 600_000;
+export const DEFAULT_VISION_BATCH_SIZE = 4;
 export const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
 
 function value(env, ...names) {
@@ -51,6 +52,9 @@ export function applySavedProviderConfig(aiConfig, saved = {}) {
   if (saved.visionTransport) aiConfig.vision.transport = saved.visionTransport;
   aiConfig.keeper.mode = aiConfig.mode;
   aiConfig.vision.mode = aiConfig.mode;
+  aiConfig.vision.batchSize = aiConfig.vision.transport === "http"
+    ? (aiConfig.vision.batchSize > 1 ? aiConfig.vision.batchSize : DEFAULT_VISION_BATCH_SIZE)
+    : 1;
   if (saved.textEndpoint) aiConfig.keeper.base = saved.textEndpoint;
   if (saved.textModel) aiConfig.keeper.model = saved.textModel;
   if (saved.visionEndpoint && aiConfig.vision.transport !== "mcp") aiConfig.vision.base = saved.visionEndpoint;
@@ -91,6 +95,7 @@ export function loadConfig(env = process.env) {
   const embedding = loadEmbeddingConfig(env);
   const maxTokens = positiveInt(env.VISION_MAX_TOKENS, DEFAULT_VISION_MAX_TOKENS, 32_768);
   const timeoutMs = positiveInt(env.VISION_TIMEOUT_MS, DEFAULT_VISION_TIMEOUT_MS, 900_000);
+  const batchSize = positiveInt(env.VISION_BATCH_SIZE, DEFAULT_VISION_BATCH_SIZE, 6);
   const reasoningEffort = normalizeReasoningEffort(value(env, "VISION_REASONING_EFFORT"));
   const keeper = mode === AI_PROVIDER_ZAI_CODING_PLAN
     ? {
@@ -114,7 +119,7 @@ export function loadConfig(env = process.env) {
         reasoningEffort,
       };
   const vision = mode === AI_PROVIDER_ZAI_CODING_PLAN
-    ? { mode, transport: "mcp", model: MCP_MODEL_LABEL, key, keySource, maxTokens, timeoutMs, reasoningEffort }
+    ? { mode, transport: "mcp", model: MCP_MODEL_LABEL, key, keySource, maxTokens, timeoutMs, reasoningEffort, batchSize: 1 }
     : {
         mode,
         transport: "http",
@@ -125,6 +130,7 @@ export function loadConfig(env = process.env) {
         maxTokens,
         timeoutMs,
         reasoningEffort,
+        batchSize,
       };
   return {
     mode,
