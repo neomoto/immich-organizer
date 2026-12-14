@@ -392,7 +392,7 @@ export class Engine {
               images.push({ ...image, label: { role: "neighbor", assetId: peer.id, source: neighbor.source } });
             } catch { neighbor.previewUnavailable = true; }
           }
-          result = await this.modelCall(o, (signal) => analyze(images, context, this.config.vision, fetch));
+          result = await this.modelCall(o, (signal) => analyze(images, context, this.config.vision, fetch, signal));
         }
         result.model = this.config.vision.model;
         result.promptVersion = PROMPT_VERSION;
@@ -410,11 +410,12 @@ export class Engine {
               result = await this.visionMcpCall(o, a, { ...context, preliminary: result, webEvidence: sources });
             } else {
               result = await this.modelCall(o, (signal) => analyze(
-                  images,
-                  { ...context, preliminary: result, webEvidence: sources },
-                  this.config.vision,
-                  fetch,
-                ), signal);
+                images,
+                { ...context, preliminary: result, webEvidence: sources },
+                this.config.vision,
+                fetch,
+                signal,
+              ));
             }
             result.webSources = sources;
           }

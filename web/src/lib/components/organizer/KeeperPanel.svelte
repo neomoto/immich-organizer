@@ -155,7 +155,7 @@
       return {
         key: 'working',
         heading: 'Keeper is working in the background',
-        body: `${labelForOperation(task.operation)} · ${statusLabel(task.status)}${percent === null ? '' : ` · ${percent}% analyzed`}`,
+        body: `${labelForOperation(task.operation)} · ${statusLabel(task.status, task.waitReason)}${percent === null ? '' : ` · ${percent}% analyzed`}`,
         primaryLabel: 'View progress',
         run: () => openTaskDetail(task.id),
       };
@@ -321,7 +321,7 @@
     );
   }
 
-  function statusLabel(status: string) {
+  function statusLabel(status: string, waitReason?: string | null) {
     switch (status) {
       case 'queued': {
         return 'Queued';
@@ -330,7 +330,10 @@
         return 'Analyzing';
       }
       case 'waiting': {
-        return 'Waiting for processing window or quota';
+        if (waitReason === 'Waiting for analysis to finish') {
+          return 'Analyzing';
+        }
+        return waitReason || 'Waiting for processing window or quota';
       }
       case 'paused': {
         return 'Paused';
@@ -874,9 +877,7 @@
                   >
                     <span class="keeper-task-row__title">{labelForOperation(task.operation)}</span>
                     <span class="keeper-task-row__status">
-                      {statusLabel(task.status)}{percent === null ? '' : ` · ${percent}%`}
-                      {#if task.status === 'waiting' && task.waitReason}
-                        · {task.waitReason}{/if}
+                      {statusLabel(task.status, task.waitReason)}{percent === null ? '' : ` · ${percent}%`}
                     </span>
                     {#if task.status === 'failed' && task.error}
                       <span class="keeper-task-row__counts">{task.error}</span>
@@ -905,7 +906,7 @@
                   class="keeper-result-row"
                   onclick={() => openTaskDetail(item.task.id)}
                   ><span>{labelForOperation(item.task.operation)}</span><span
-                    >{statusLabel(item.task.status)} · {formatDate(item.task.updatedAt)}</span
+                    >{statusLabel(item.task.status, item.task.waitReason)} · {formatDate(item.task.updatedAt)}</span
                   ></button
                 >{:else if item.kind === 'suggestion'}<button
                   type="button"
@@ -1196,7 +1197,7 @@
                 ><span class="keeper-task-row__title">{labelForOperation(task.operation)}</span><span
                   class="keeper-task-row__scope">{scopeLabel(task.scope)} · fixed when started</span
                 ><span class="keeper-task-row__status"
-                  >{statusLabel(task.status)} {percent === null ? '' : `· ${percent}%`}</span
+                  >{statusLabel(task.status, task.waitReason)} {percent === null ? '' : `· ${percent}%`}</span
                 >{#if percent !== null}<span class="keeper-progress" aria-label={`${percent}% analyzed`}
                     ><span style={`width:${percent}%`}></span></span
                   >{/if}<span class="keeper-task-row__counts"
@@ -1237,7 +1238,7 @@
                 <h3>{labelForOperation(selectedTask.operation)}</h3>
               </div>
               <div class="keeper-heading-actions">
-                <span>{statusLabel(selectedTask.status)}</span>
+                <span>{statusLabel(selectedTask.status, selectedTask.waitReason)}</span>
                 {#if ['queued', 'running', 'waiting'].includes(selectedTask.status)}<button
                     type="button"
                     class="keeper-link-button"

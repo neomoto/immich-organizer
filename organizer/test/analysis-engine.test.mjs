@@ -124,3 +124,66 @@ test("application holds an asset row lock while independent journal commits rema
     await sql.end();
   }
 });
+
+test("direct webLookup runs pass-2 refinement with modelCall signal and records webSources", async (t) => {
+  const original = {
+    caption: "Pier 39 sea lions in San Francisco",
+    objects: ["sea lion"],
+    activities: [],
+    tags: [],
+    ocr: [],
+    category: "photo",
+    evidence: [{ id: "e1", kind: "visual", text: "Wooden dock with sea lions" }],
+    date: null,
+    location: { name: "Pier 39, San Francisco", latitude: 37.81, longitude: -122.41, precision: "venue", kind: "capture", confidence: "high", evidenceIds: ["e1"] },
+    event: null,
+  };
+  const refined = {
+    ...original,
+    evidence: [
+      ...original.evidence,
+      { id: "e2", kind: "web", text: "Pier 39 article", url: "https://en.wikipedia.org/wiki/Pier_39" },
+    ],
+  };
+  const contexts = [];
+  let chatCalls = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const target = String(url);
+    if (target.startsWith("https://en.wikipedia.org/w/api.php")) {
+      return new Response(JSON.stringify({
+        query: {
+          pages: {
+            1: { title: "Pier 39", fullurl: "https://en.wikipedia.org/wiki/Pier_39", extract: "Pier 39 is a shopping center in San Francisco.", coordinates: [{ lat: 37.8087, lon: -122.4098 }] },
+          },
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    chatCalls += 1;
+    const body = JSON.parse(init.body);
+    const textPart = body.messages[1].content.find((part) => part.type === "text");
+    contexts.push(JSON.parse(textPart.text));
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify(chatCalls === 1 ? original : refined) } }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+
+  const { sql, queries } = harness((q) => (q.includes("RETURNING *") && !q.includes("UPDATE assets SET result="))
+    ? [{ ...row, attempts: 0 }]
+    : q.includes("UPDATE assets SET result=") ? [{ id: row.id }] : []);
+  const engine = new Engine(sql, {}, {
+    aiProvider: "direct",
+    vision: { key: "fake", base: "http://qwen.test/v1", model: "qwen4" },
+  });
+  engine.owner = async () => ({ id: "owner", settings: { enabled: true, webLookup: true } });
+  engine.asset = async () => ({ id: "asset", type: "IMAGE", originalFileName: "img.jpg", exifInfo: {} });
+  engine.context = async () => ({ neighbors: [] });
+  engine.images = async () => [{ label: { role: "target" }, url: "data:image/jpeg;base64,AAAA" }];
+  engine.modelCall = async (_owner, send) => send(new AbortController().signal);
+
+  assert.equal(await engine.work(), true);
+  assert.equal(chatCalls, 2);
+  assert.equal(contexts[0].webEvidence, undefined);
+  assert.equal(contexts[1].webEvidence[0].url, "https://en.wikipedia.org/wiki/Pier_39");
+  const checkpoint = queries.filter((q) => q.query.includes("UPDATE assets SET result=") && q.query.includes("proposal=")).at(-1);
+  assert.equal(checkpoint.values[0].webSources[0].url, "https://en.wikipedia.org/wiki/Pier_39");
+});

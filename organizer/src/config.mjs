@@ -143,35 +143,41 @@ export function loadConfig(env = process.env) {
     providerState: state,
     // Status is deliberately derived from booleans and non-sensitive labels.
     status() {
-      const configured = !!key;
+      const currentMode = this.mode;
+      const textConfigured = !!(this.keeper.key && this.keeper.base);
+      const visionConfigured = this.vision.transport === "mcp"
+        ? !!this.visionMcp.key
+        : !!(this.vision.key && this.vision.base);
+      const configured = textConfigured || visionConfigured;
+      const currentKeySource = this.keeper.key && this.keeper.key !== key ? "saved" : keySource;
       return {
-        mode,
-        model: keeper.model,
+        mode: currentMode,
+        model: this.keeper.model,
         configured,
-        keySource,
+        keySource: currentKeySource,
         text: {
-          configured,
-          model: keeper.model,
-          endpoint: keeper.base,
-          failure: state.textFailure || (!configured
-            ? mode === AI_PROVIDER_ZAI_CODING_PLAN ? "Coding Plan text key is missing" : "Direct text provider key is missing"
+          configured: textConfigured,
+          model: this.keeper.model,
+          endpoint: this.keeper.base,
+          failure: state.textFailure || (!textConfigured
+            ? currentMode === AI_PROVIDER_ZAI_CODING_PLAN ? "Coding Plan text key is missing" : "Direct text provider key is missing"
             : null),
         },
         vision: {
-          configured,
-          model: vision.model,
-          transport: vision.transport,
-          endpoint: vision.transport === "mcp" ? "zai-mcp-server" : vision.base,
-          failure: state.visionFailure || (!configured
-            ? mode === AI_PROVIDER_ZAI_CODING_PLAN ? "Vision MCP key is missing" : "Direct vision provider key is missing"
+          configured: visionConfigured,
+          model: this.vision.model,
+          transport: this.vision.transport,
+          endpoint: this.vision.transport === "mcp" ? "zai-mcp-server" : this.vision.base,
+          failure: state.visionFailure || (!visionConfigured
+            ? currentMode === AI_PROVIDER_ZAI_CODING_PLAN ? "Vision MCP key is missing" : "Direct vision provider key is missing"
             : null),
         },
         embedding: {
-          configured: !!embedding,
-          model: embedding?.model || null,
-          dims: embedding?.dim || null,
-          endpoint: embedding?.base || null,
-          failure: embedding ? state.embeddingFailure || null : "Embedding provider is not configured",
+          configured: !!this.embedding,
+          model: this.embedding?.model || null,
+          dims: this.embedding?.dim || null,
+          endpoint: this.embedding?.base || null,
+          failure: this.embedding ? state.embeddingFailure || null : "Embedding provider is not configured",
         },
       };
     },

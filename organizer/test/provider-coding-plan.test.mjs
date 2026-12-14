@@ -183,4 +183,10 @@ test("switching from Coding Plan env to saved direct HTTP sets vision endpoint a
   const status = providerStatus(aiConfig, { mode: "direct", visionTransport: "http", visionEndpoint: "http://192.168.1.191:8000/v1", visionModel: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", reasoningEffort: "xhigh" }, "saved");
   assert.equal(status.reasoningEffort, "xhigh");
   assert.equal(status.vision.endpoint, "http://192.168.1.191:8000/v1");
+  const liveStatus = aiConfig.status();
+  assert.equal(liveStatus.mode, "direct");
+  assert.equal(liveStatus.configured, true);
+  assert.equal(liveStatus.keySource, "saved");
+  assert.equal(liveStatus.vision.transport, "http");
+  assert.equal(liveStatus.vision.endpoint, "http://192.168.1.191:8000/v1");
 });

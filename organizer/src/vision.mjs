@@ -196,7 +196,7 @@ export function normalizeObservation(raw) {
   };
 }
 
-export async function analyze(images, context, config, fetcher = fetch) {
+export async function analyze(images, context, config, fetcher = fetch, signal) {
   if (images.length > 12) throw Error("Too many analysis images");
   const requestBody = {
     model: config.model,
@@ -216,6 +216,8 @@ export async function analyze(images, context, config, fetcher = fetch) {
       },
     ],
   };
+  const timeout = AbortSignal.timeout(Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 600_000);
+  const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const r = await fetcher(
     `${config.base.replace(/\/$/, "")}/chat/completions`,
     {
@@ -225,7 +227,7 @@ export async function analyze(images, context, config, fetcher = fetch) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : 600_000),
+      signal: requestSignal,
     },
   );
   if (!r.ok) {
