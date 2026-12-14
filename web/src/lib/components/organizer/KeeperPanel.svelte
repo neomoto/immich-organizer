@@ -73,6 +73,7 @@
   let suggestCleanup = $state(true);
   let selectedSuggestionId = $state('');
   let suggestionErrors = $state<Record<string, string>>({});
+  let bulkProgress = $state<{ done: number; total: number } | null>(null);
   let failedThumbnails = $state<Record<string, boolean>>({});
   let taskComposerOpen = $state(false);
   let taskFormError = $state('');
@@ -105,6 +106,9 @@
   );
   const attentionTasks = $derived(tasks.filter((task) => task.status === 'failed' || task.status === 'waiting'));
   const reviewCount = $derived(suggestions.length);
+  const bulkAppliableSuggestions = $derived(
+    suggestions.filter((item) => item.kind !== 'cleanup' && item.kind !== 'share'),
+  );
   const incomingActive = $derived(incomingEnabled && settings?.settings.enabled !== false);
   const overviewSuggestions = $derived(suggestions.slice(0, 3));
   function countFor(statusName: string) {
@@ -259,6 +263,10 @@
         parts.push(`Longitude ${longitude}`);
       }
       rows.push({ label: 'Place', text: parts.length > 0 ? parts.join(' · ') : 'Not set' });
+    }
+    if ('tags' in values) {
+      const tags = values.tags ?? [];
+      rows.push({ label: 'Tags', text: tags.length > 0 ? tags.join(', ') : 'None' });
     }
     if ('tagIds' in values) {
       const tagIds = values.tagIds ?? [];
@@ -659,6 +667,15 @@
     }
   }
 
+  function resolveSuggestionLocally(suggestionIdToRemove: string) {
+    suggestions = suggestions.filter((candidate) => candidate.id !== suggestionIdToRemove);
+    if (Object.hasOwn(suggestionErrors, suggestionIdToRemove)) {
+      const remainingErrors = { ...suggestionErrors };
+      delete remainingErrors[suggestionIdToRemove];
+      suggestionErrors = remainingErrors;
+    }
+  }
+
   async function review(suggestion: Suggestion, action: 'accept' | 'dismiss') {
     busy = true;
     error = '';
@@ -674,10 +691,7 @@
       } else {
         await organizerDismissSuggestion(suggestion.id, body);
       }
-      suggestions = suggestions.filter((item) => item.id !== suggestion.id);
-      const remainingErrors = { ...suggestionErrors };
-      delete remainingErrors[suggestion.id];
-      suggestionErrors = remainingErrors;
+      resolveSuggestionLocally(suggestion.id);
       notice =
         action === 'accept'
           ? 'Applied the reviewed change.'
@@ -691,6 +705,18 @@
           : (root?.querySelector<HTMLElement>('#keeper-review-empty') ?? undefined);
       target?.focus();
     } catch (error_) {
+      if (error_ instanceof OrganizerRequestError && error_.status === 409 && error_.code === 'already_resolved') {
+        resolveSuggestionLocally(suggestion.id);
+        notice = 'This change was already applied or resolved and was removed from the review list.';
+        await tick();
+        const cards = root?.querySelectorAll<HTMLElement>('[data-suggestion-id]');
+        const target =
+          cards && cards.length > 0
+            ? cards[Math.min(Math.max(index, 0), cards.length - 1)]
+            : (root?.querySelector<HTMLElement>('#keeper-review-empty') ?? undefined);
+        target?.focus();
+        return;
+      }
       // Revision conflicts and transient failures keep the card with the
       // reason beside its actions; nothing is retried automatically.
       suggestionErrors = {
@@ -698,6 +724,63 @@
         [suggestion.id]: error_ instanceof Error ? error_.message : String(error_),
       };
     } finally {
+      busy = false;
+    }
+  }
+
+  async function applyAllSuggestions() {
+    if (busy || bulkAppliableSuggestions.length === 0) {
+      return;
+    }
+    const batch = [...bulkAppliableSuggestions];
+    busy = true;
+    error = '';
+    notice = '';
+    bulkProgress = { done: 0, total: batch.length };
+    let applied = 0;
+    let alreadyResolved = 0;
+    let failed = 0;
+    try {
+      for (const [index, item] of batch.entries()) {
+        try {
+          await organizerAcceptSuggestion(item.id, {
+            expectedRevision: item.assetRevision,
+            expectedEvidenceRevision: item.evidenceRevision,
+            reviewed: true,
+          });
+          applied += 1;
+          resolveSuggestionLocally(item.id);
+        } catch (error_) {
+          if (error_ instanceof OrganizerRequestError && error_.status === 409 && error_.code === 'already_resolved') {
+            alreadyResolved += 1;
+            resolveSuggestionLocally(item.id);
+          } else {
+            failed += 1;
+            suggestionErrors = {
+              ...suggestionErrors,
+              [item.id]: error_ instanceof Error ? error_.message : String(error_),
+            };
+          }
+        }
+        bulkProgress = { done: index + 1, total: batch.length };
+      }
+      const parts: string[] = [];
+      if (applied === 0 && alreadyResolved > 0 && failed === 0) {
+        parts.push(`All ${alreadyResolved} change${alreadyResolved === 1 ? ' was' : 's were'} already applied.`);
+      } else {
+        parts.push(`Applied ${applied} change${applied === 1 ? '' : 's'}`);
+        if (alreadyResolved > 0) {
+          parts.push(`${alreadyResolved} already resolved`);
+        }
+        if (failed > 0) {
+          parts.push(`${failed} need${failed === 1 ? 's' : ''} attention`);
+        }
+        notice = `${parts.join(', ')}.`;
+        return;
+      }
+      notice = parts.join(' ');
+    } finally {
+      bulkProgress = null;
       busy = false;
     }
   }
@@ -1064,10 +1147,31 @@
       <section class="keeper-section" aria-labelledby="keeper-review-heading">
         <div class="keeper-section-heading">
           <h2 id="keeper-review-heading">Review changes</h2>
-          {#if hasLoadedOnce}<span class="keeper-muted"
-              >Showing {suggestions.length} suggestion{suggestions.length === 1 ? '' : 's'}</span
-            >{/if}
+          <div class="keeper-review-actions">
+            {#if hasLoadedOnce}<span class="keeper-muted"
+                >Showing {suggestions.length} suggestion{suggestions.length === 1 ? '' : 's'}</span
+              >{/if}
+            {#if bulkAppliableSuggestions.length > 0}
+              <button
+                type="button"
+                class="keeper-button"
+                data-testid="keeper-bulk-apply"
+                onclick={() => void applyAllSuggestions()}
+                disabled={busy}
+              >
+                {bulkProgress
+                  ? `Applying ${bulkProgress.done} / ${bulkProgress.total}…`
+                  : `Apply all (${bulkAppliableSuggestions.length})`}
+              </button>
+            {/if}
+          </div>
         </div>
+        {#if autoFillFields}
+          <p class="keeper-muted">
+            Auto-fill is on: empty descriptions, tags, and missing dates/places apply automatically in the background.
+            Overwrites and duplicate cleanups stay here for review.
+          </p>
+        {/if}
         {#if suggestions.length === 0 && hasLoadedOnce}
           <section class="keeper-empty-state" id="keeper-review-empty" tabindex="-1">
             <strong>No changes to review</strong>
@@ -1924,6 +2028,12 @@
   .keeper-review-list {
     display: grid;
     gap: 1rem;
+  }
+  .keeper-review-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
   }
   .keeper-review-card {
     display: grid;

@@ -211,9 +211,49 @@ export class OrganizerRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'OrganizerRequestError';
+  }
+}
+
+const ERROR_CODE_MESSAGES: Record<string, string> = {
+  already_resolved: 'This change was already applied or resolved.',
+  stale_revision: 'This photo changed since the suggestion was created.',
+  evidence_changed: 'The suggestion evidence changed. Reload suggestions to review the latest version.',
+  value_changed: 'This photo was edited in Immich since analysis ran.',
+  locked: 'This field is locked on the photo.',
+  review_required: 'Explicit review confirmation is required before applying this change.',
+  access_revoked: 'This photo is no longer accessible.',
+};
+
+function parseErrorCode(input: unknown): string | undefined {
+  let value = input;
+  for (let depth = 0; depth <= 3; depth += 1) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+        return;
+      }
+      try {
+        value = JSON.parse(trimmed) as unknown;
+        continue;
+      } catch {
+        return;
+      }
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return;
+    }
+    const objectValue = value as Record<string, unknown>;
+    if (typeof objectValue.code === 'string' && objectValue.code.trim()) {
+      return objectValue.code.trim();
+    }
+    if (!Object.hasOwn(objectValue, 'message')) {
+      return;
+    }
+    value = objectValue.message;
   }
 }
 
@@ -278,12 +318,15 @@ export async function organizer<T = unknown>(
       // Keep the plain response text for the error detail.
     }
     const detail = parseErrorPayload(data);
+    const code = parseErrorCode(data);
     throw new OrganizerRequestError(
       detail ||
+        (code && ERROR_CODE_MESSAGES[code]) ||
         (response.status === 503
           ? 'Organizer worker is not configured.'
           : `Organizer request failed (${response.status})`),
       response.status,
+      code,
     );
   }
   if (response.status === 204) {

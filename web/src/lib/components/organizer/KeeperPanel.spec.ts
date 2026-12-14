@@ -207,4 +207,70 @@ describe('KeeperPanel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('removes an already_resolved card cleanly on single Apply change without showing an error alert', async () => {
+    vi.mocked(organizerSuggestions).mockResolvedValue({
+      suggestions: [makeSuggestion({ id: 'already-done' })],
+      nextCursor: null,
+    });
+    vi.mocked(organizerAcceptSuggestion).mockRejectedValueOnce(
+      new OrganizerRequestError('This change was already applied or resolved.', 409, 'already_resolved'),
+    );
+    const view = await render(KeeperPanel);
+    await expect.poll(() => view.getByTestId('keeper-preview-suggestion').all().length).toBe(1);
+    await view.getByRole('button', { name: 'Review suggestions' }).click();
+    await expect.element(view.getByRole('button', { name: 'Apply change' })).toBeInTheDocument();
+    await view.getByRole('button', { name: 'Apply change' }).click();
+    await expect.poll(() => view.container.querySelector('[data-suggestion-id="already-done"]')).toBeNull();
+    await expect
+      .element(view.getByRole('status'))
+      .toHaveTextContent('This change was already applied or resolved and was removed from the review list.');
+    expect(view.container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('bulk applies non-destructive suggestions, skips cleanup, and reports resolved vs conflicted cards', async () => {
+    vi.mocked(organizerSuggestions).mockResolvedValue({
+      suggestions: [
+        makeSuggestion({ id: 'ok-desc', kind: 'description' }),
+        makeSuggestion({ id: 'ok-tag', kind: 'tag', before: { tags: [] }, after: { tags: ['AI/sunset', 'AI/beach'] } }),
+        makeSuggestion({ id: 'gone-409', kind: 'description' }),
+        makeSuggestion({ id: 'edited-409', kind: 'description' }),
+        makeSuggestion({ id: 'dup-cleanup', kind: 'cleanup' }),
+      ],
+      nextCursor: null,
+    });
+    vi.mocked(organizerAcceptSuggestion)
+      .mockResolvedValueOnce({} as never)
+      .mockResolvedValueOnce({} as never)
+      .mockRejectedValueOnce(
+        new OrganizerRequestError('This change was already applied or resolved.', 409, 'already_resolved'),
+      )
+      .mockRejectedValueOnce(
+        new OrganizerRequestError('This photo was edited in Immich since analysis ran.', 409, 'value_changed'),
+      );
+
+    const view = await render(KeeperPanel);
+    await expect.element(view.getByRole('button', { name: 'Review suggestions' })).toBeInTheDocument();
+    await view.getByRole('button', { name: 'Review suggestions' }).click();
+
+    await expect.element(view.getByTestId('keeper-bulk-apply')).toHaveTextContent('Apply all (4)');
+    expect(view.container.textContent).toContain('AI/sunset, AI/beach');
+    expect(view.container.textContent).not.toContain('Not provided');
+
+    await view.getByTestId('keeper-bulk-apply').click();
+
+    await expect
+      .element(view.getByRole('status'))
+      .toHaveTextContent('Applied 2 changes, 1 already resolved, 1 needs attention.');
+    expect(organizerAcceptSuggestion).toHaveBeenCalledTimes(4);
+    expect(view.container.querySelector('[data-suggestion-id="ok-desc"]')).toBeNull();
+    expect(view.container.querySelector('[data-suggestion-id="ok-tag"]')).toBeNull();
+    expect(view.container.querySelector('[data-suggestion-id="gone-409"]')).toBeNull();
+    expect(view.container.querySelector('[data-suggestion-id="edited-409"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-suggestion-id="dup-cleanup"]')).not.toBeNull();
+    const editedAlert = view.container
+      .querySelector('[data-suggestion-id="edited-409"]')
+      ?.querySelector('[role="alert"]');
+    expect(editedAlert?.textContent).toContain('This photo was edited in Immich since analysis ran.');
+  });
 });

@@ -111,6 +111,7 @@ export interface SuggestionValues {
   latitude?: number | null;
   longitude?: number | null;
   tagIds?: string[];
+  tags?: string[];
   albumId?: string;
 }
 
