@@ -40,6 +40,7 @@
   import { getAlbumActions, getAlbumAssetsActions, isAlbumEditor, isAlbumOwner } from '#lib/services/album.service.ts';
   import { getGlobalActions } from '#lib/services/app.service.ts';
   import { getAssetBulkActions } from '#lib/services/asset.service.ts';
+  import { familyKeeperStore } from '#lib/stores/family-keeper.svelte.ts';
   import { SlideshowNavigation, SlideshowState, slideshowStore } from '#lib/stores/slideshow.store.ts';
   import { handlePromiseError } from '#lib/utils.ts';
   import { delay } from '#lib/utils/asset-utils.ts';
@@ -59,7 +60,7 @@
     mdiPlus,
     mdiPresentationPlay,
   } from '@mdi/js';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { t } from 'svelte-i18n';
   import { fly } from 'svelte/transition';
   import { goto, onNavigate } from '$app/navigation';
@@ -244,6 +245,19 @@
       (album.isActivityEnabled || activityManager.commentCount > 0),
   );
   const isEditor = $derived(isAlbumEditor(album));
+
+  $effect(() => {
+    const selectedAssets =
+      viewMode === AlbumPageViewMode.SELECT_ASSETS ? timelineMultiSelectManager.assets : assetMultiSelectManager.assets;
+    const currentAssetId = assetViewerManager.isViewing ? assetViewerManager.asset?.id : undefined;
+    untrack(() =>
+      familyKeeperStore.updateContext({
+        album: { id: album.id, title: album.albumName },
+        currentAssetId,
+        selectedAssetIds: selectedAssets.map(({ id }) => id),
+      }),
+    );
+  });
 
   const isSelectionMode = $derived(
     viewMode === AlbumPageViewMode.SELECT_ASSETS || viewMode === AlbumPageViewMode.SELECT_THUMBNAIL,

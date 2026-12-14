@@ -87,7 +87,7 @@
           icon={mdiMagnify}
           href={Route.search()}
           id="search-button"
-          class="sm:hidden"
+          class="hidden md:flex"
           aria-label={$t('go_to_search')}
         />
 
@@ -114,9 +114,12 @@
           />
         {/if}
 
-        <ThemeButton />
+        <div class="hidden md:block">
+          <ThemeButton />
+        </div>
 
         <div
+          class="hidden md:block"
           use:clickOutside={{
             onOutclick: () => (shouldShowNotificationPanel = false),
             onEscape: () => (shouldShowNotificationPanel = false),
@@ -147,7 +150,9 @@
           {/if}
         </div>
 
-        <ActionButton action={Cast} />
+        <div class="hidden md:block">
+          <ActionButton action={Cast} />
+        </div>
 
         <div
           use:clickOutside={{
@@ -174,3 +179,26 @@
     </div>
   </div>
 </nav>
+
+<style>
+  @media (max-width: 767px) {
+    #dashboard-navbar > div {
+      grid-template-columns: 3.5rem minmax(0, 1fr);
+      padding-inline: 0.25rem;
+    }
+
+    #dashboard-navbar > div > div:first-child {
+      margin-inline: 0.25rem;
+    }
+
+    #dashboard-navbar > div > div:last-child {
+      min-width: 0;
+      padding-inline-end: 0.25rem;
+    }
+
+    #dashboard-navbar section {
+      min-width: 0;
+      gap: 0.1rem;
+    }
+  }
+</style>

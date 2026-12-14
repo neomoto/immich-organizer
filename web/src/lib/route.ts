@@ -49,6 +49,11 @@ export const Route = {
   viewAlbumAsset: ({ albumId, assetId }: { albumId: string; assetId: string }) =>
     `/albums/${albumId}/photos/${assetId}`,
 
+  // family library
+  collections: () => '/collections',
+  keeper: () => '/keeper',
+  activity: () => '/activity',
+
   // buy
   buy: () => '/buy',
 

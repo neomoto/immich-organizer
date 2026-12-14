@@ -13,6 +13,7 @@ import {
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
 import { isEmpty, isUndefined, omitBy } from 'lodash-es';
 import { InjectKysely } from 'nestjs-kysely';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { JOBS_LIBRARY_PAGINATION_SIZE } from 'src/constants.js';
 import { LockableProperty, Stack } from 'src/database.js';
 import { Chunked, ChunkedArray, DummyValue, GenerateSql } from 'src/decorators.js';
@@ -175,6 +176,8 @@ const withBoundingBox = <T>(qb: SelectQueryBuilder<DB, 'asset' | 'asset_exif', T
 
 @Injectable()
 export class AssetRepository {
+  private readonly metadataLocks = new AsyncLocalStorage<Map<string, Kysely<DB>>>();
+
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   @GenerateSql({
@@ -186,9 +189,10 @@ export class AssetRepository {
     ],
   })
   async upsertExif({ exif, audio, video, keyframes, lockedPropertiesBehavior }: UpsertExifOptions): Promise<void> {
-    let query = this.db;
-    if (audio) {
-      (query as any) = this.db.with('audio', (qb) =>
+    await this.withMetadataLock(exif.assetId, async (connection) => {
+      let query = connection;
+      if (audio) {
+        (query as any) = connection.with('audio', (qb) =>
         qb
           .insertInto('asset_audio')
           .values(audio)
@@ -302,10 +306,38 @@ export class AssetRepository {
               },
               exif,
             ),
-          };
-        }),
-      )
-      .execute();
+            };
+          }),
+        )
+        .execute();
+    });
+  }
+
+  /**
+  Serialize EXIF updates, metadata extraction, and sidecar writes for one
+  asset across all Immich processes. PostgreSQL advisory locks are held on
+  a dedicated connection for the complete callback, including the filesystem
+  write in MetadataService. Re-entrant per async context so nested callers
+  (such as handleMetadataExtraction calling upsertExif) do not self-deadlock.
+  */
+  async withMetadataLock<T>(assetId: string, callback: (connection: Kysely<DB>) => Promise<T>): Promise<T> {
+    const held = this.metadataLocks.getStore();
+    const existing = held?.get(assetId);
+    if (existing) {
+      return callback(existing);
+    }
+
+    return this.db.connection().execute(async (connection) => {
+      const key = `immich-organizer-metadata:${assetId}`;
+      await sql`SELECT pg_advisory_lock(hashtextextended(${key}, 0))`.execute(connection);
+      const next = new Map(held);
+      next.set(assetId, connection);
+      try {
+        return await this.metadataLocks.run(next, () => callback(connection));
+      } finally {
+        await sql`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`.execute(connection);
+      }
+    });
   }
 
   @GenerateSql({ params: [[DummyValue.UUID], { model: DummyValue.STRING }] })
@@ -315,29 +347,40 @@ export class AssetRepository {
       return;
     }
 
-    await this.db
-      .updateTable('asset_exif')
-      .set((eb) => ({
-        ...options,
-        lockedProperties: distinctLocked(eb, Object.keys(options) as LockableProperty[]),
-      }))
-      .where('assetId', 'in', ids)
-      .execute();
+    await this.withMetadataLocks(ids, () =>
+      this.db
+        .updateTable('asset_exif')
+        .set((eb) => ({
+          ...options,
+          lockedProperties: distinctLocked(eb, Object.keys(options) as LockableProperty[]),
+        }))
+        .where('assetId', 'in', ids)
+        .execute(),
+    );
   }
 
   @GenerateSql({ params: [[DummyValue.UUID], DummyValue.NUMBER, DummyValue.STRING] })
   @Chunked()
   updateDateTimeOriginal(ids: string[], delta?: number, timeZone?: string) {
-    return this.db
-      .updateTable('asset_exif')
-      .set((eb) => ({
-        dateTimeOriginal: sql`"dateTimeOriginal" + ${(delta ?? 0) + ' minute'}::interval`,
-        timeZone,
-        lockedProperties: distinctLocked(eb, ['dateTimeOriginal', 'timeZone']),
-      }))
-      .where('assetId', 'in', ids)
-      .returning(['assetId', 'dateTimeOriginal', 'timeZone'])
-      .execute();
+    return this.withMetadataLocks(ids, () =>
+      this.db
+        .updateTable('asset_exif')
+        .set((eb) => ({
+          dateTimeOriginal: sql`"dateTimeOriginal" + ${(delta ?? 0) + ' minute'}::interval`,
+          timeZone,
+          lockedProperties: distinctLocked(eb, ['dateTimeOriginal', 'timeZone']),
+        }))
+        .where('assetId', 'in', ids)
+        .returning(['assetId', 'dateTimeOriginal', 'timeZone'])
+        .execute(),
+    );
+  }
+
+  private async withMetadataLocks<T>(assetIds: string[], callback: () => Promise<T>): Promise<T> {
+    const ids = [...new Set(assetIds)].sort();
+    const acquire = (index: number): Promise<T> =>
+      index >= ids.length ? callback() : this.withMetadataLock(ids[index], () => acquire(index + 1));
+    return acquire(0);
   }
 
   @GenerateSql({ params: [DummyValue.UUID, ['description']] })

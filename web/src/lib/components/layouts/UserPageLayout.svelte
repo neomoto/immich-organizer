@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import FamilyBottomNavigation from '#lib/components/family/FamilyBottomNavigation.svelte';
   import NavigationBar from '#lib/components/shared-components/navigation-bar/NavigationBar.svelte';
   import UserSidebar from '#lib/components/shared-components/side-bar/UserSidebar.svelte';
   import type { HeaderButtonActionItem } from '#lib/types.ts';
@@ -63,7 +64,7 @@
   {/if}
 
   <main class="relative">
-    <div class="{scrollbarClass} absolute {hasTitleClass} w-full overflow-y-auto p-2" {...rest}>
+    <div class="{scrollbarClass} absolute {hasTitleClass} w-full overflow-y-auto p-2 max-md:pb-24" {...rest}>
       {@render children?.()}
     </div>
 
@@ -104,3 +105,5 @@
     {/if}
   </main>
 </div>
+
+<FamilyBottomNavigation hidden={hideNavbar} />

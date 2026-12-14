@@ -190,6 +190,47 @@ describe(MetadataService.name, () => {
       expect(mocks.asset.update).not.toHaveBeenCalled();
     });
 
+    it('should serialize exif extraction and upsert under withMetadataLock before emitting AssetMetadataExtracted', async () => {
+      const asset = AssetFactory.from().file({ type: AssetFileType.Sidecar }).build();
+      const events: string[] = [];
+      let lockDepth = 0;
+
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.asset.withMetadataLock.mockImplementation(async (assetId, callback) => {
+        events.push(`lock:${assetId}`);
+        lockDepth++;
+        try {
+          return await callback({} as any);
+        } finally {
+          lockDepth--;
+          events.push(`unlock:${assetId}`);
+        }
+      });
+      mocks.metadata.readTags.mockReset();
+      mocks.metadata.readTags.mockImplementation(async () => {
+        events.push(`readTags:locked=${lockDepth > 0}`);
+        return {};
+      });
+      mocks.asset.upsertExif.mockImplementation(async () => {
+        events.push(`upsertExif:locked=${lockDepth > 0}`);
+      });
+      mocks.event.emit.mockImplementation(async (...args: unknown[]) => {
+        events.push(`emit:${String(args[0])}:locked=${lockDepth > 0}`);
+      });
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      expect(mocks.asset.withMetadataLock).toHaveBeenCalledWith(asset.id, expect.any(Function));
+      expect(events).toEqual([
+        `lock:${asset.id}`,
+        'readTags:locked=true',
+        'readTags:locked=true',
+        'upsertExif:locked=true',
+        `unlock:${asset.id}`,
+        'emit:AssetMetadataExtracted:locked=false',
+      ]);
+    });
+
     it.each(['CreationDate', 'DateTimeOriginal'] as const)('should prefer %s from a sidecar file', async (tag) => {
       const originalDate = new Date('2023-11-21T16:13:17.517Z');
       const sidecarDate = new Date('2022-01-01T00:00:00.000Z');
@@ -2201,6 +2242,30 @@ describe(MetadataService.name, () => {
   });
 
   describe('handleSidecarWrite', () => {
+    it('should delete absent capture date and coordinates from the sidecar during undo', async () => {
+      const asset = AssetFactory.from()
+        .file({ type: AssetFileType.Sidecar })
+        .exif({
+          description: '',
+          dateTimeOriginal: null,
+          latitude: null,
+          longitude: null,
+        })
+        .build();
+      const locks = ['description', 'latitude', 'longitude', 'dateTimeOriginal'] as const;
+      mocks.assetJob.getLockedPropertiesForMetadataExtraction.mockResolvedValue([...locks]);
+      mocks.assetJob.getForSidecarWriteJob.mockResolvedValue(getForSidecarWrite(asset));
+      await expect(sut.handleSidecarWrite({ id: asset.id })).resolves.toBe(JobStatus.Success);
+      expect(mocks.metadata.writeTags).toHaveBeenCalledWith(asset.files[0].path, {
+        Description: '',
+        ImageDescription: '',
+        DateTimeOriginal: null,
+        GPSLatitude: null,
+        GPSLongitude: null,
+      });
+      expect(mocks.asset.unlockProperties).toHaveBeenCalledWith(asset.id, [...locks]);
+    });
+
     it('should skip assets that no longer exist', async () => {
       mocks.assetJob.getLockedPropertiesForMetadataExtraction.mockResolvedValue([]);
       mocks.assetJob.getForSidecarWriteJob.mockResolvedValue(void 0);

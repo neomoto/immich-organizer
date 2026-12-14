@@ -1,5 +1,6 @@
 import { AssetMultiSelectManager } from '#lib/managers/asset-multi-select-manager.svelte.ts';
 import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { eventManager } from '#lib/managers/event-manager.svelte.ts';
 import { factory } from '#test/unit/factories.ts';
 import { AssetVisibility } from '@immich/sdk';
 
@@ -39,5 +40,18 @@ describe('AssetMultiSelectManager', () => {
 
     cleanup();
     authManager.reset();
+  });
+
+  it('keeps a navigation snapshot so family context can survive route changes', () => {
+    sut = new AssetMultiSelectManager({ resetOnNavigate: true });
+    const selected = factory.timelineAsset();
+    sut.selectAsset(selected);
+
+    eventManager.emit('AppNavigate');
+
+    expect(sut.selectionActive).toBe(false);
+    expect(sut.takeNavigationSelection()).toEqual([selected]);
+    expect(sut.takeNavigationSelection()).toEqual([]);
+    sut.destroy();
   });
 });

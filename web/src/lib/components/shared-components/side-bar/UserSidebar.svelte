@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { familyDestinations } from '#lib/components/family/family-navigation.ts';
   import BottomInfo from '#lib/components/shared-components/side-bar/BottomInfo.svelte';
   import RecentAlbums from '#lib/components/shared-components/side-bar/RecentAlbums.svelte';
   import Sidebar from '#lib/components/sidebar/Sidebar.svelte';
@@ -10,8 +11,6 @@
   import { NavbarGroup, NavbarItem } from '@immich/ui';
   import {
     mdiAccount,
-    mdiAccountMultiple,
-    mdiAccountMultipleOutline,
     mdiAccountOutline,
     mdiArchiveArrowDown,
     mdiArchiveArrowDownOutline,
@@ -20,14 +19,12 @@
     mdiFolderOutline,
     mdiHeart,
     mdiHeartOutline,
-    mdiImageAlbum,
-    mdiImageMultiple,
-    mdiImageMultipleOutline,
     mdiLink,
     mdiLock,
     mdiLockOutline,
     mdiMagnify,
     mdiMap,
+    mdiMapMarkerMultipleOutline,
     mdiMapOutline,
     mdiTagMultipleOutline,
     mdiToolbox,
@@ -44,7 +41,32 @@
 </script>
 
 <Sidebar ariaLabel={$t('primary')}>
-  <NavbarItem title={$t('photos')} href={Route.photos()} icon={mdiImageMultipleOutline} activeIcon={mdiImageMultiple} />
+  {#each familyDestinations as destination (destination.id)}
+    {#if destination.id === 'collections'}
+      <NavbarItem
+        title={destination.label}
+        href={destination.href}
+        icon={destination.icon}
+        activeIcon={destination.activeIcon}
+        bind:expanded={$recentAlbumsDropdown}
+      >
+        {#snippet items()}
+          <span in:fly={{ y: -20 }} class="hidden md:block">
+            <RecentAlbums />
+          </span>
+        {/snippet}
+      </NavbarItem>
+    {:else}
+      <NavbarItem
+        title={destination.label}
+        href={destination.href}
+        icon={destination.icon}
+        activeIcon={'activeIcon' in destination ? destination.activeIcon : undefined}
+      />
+    {/if}
+  {/each}
+
+  <NavbarGroup title="Library tools" size="tiny" />
 
   <NavbarItem title={$t('explore')} href={Route.explore()} icon={mdiMagnify} />
 
@@ -60,33 +82,12 @@
     <NavbarItem title={$t('people')} href={Route.people()} icon={mdiAccountOutline} activeIcon={mdiAccount} />
   {/if}
 
+  <NavbarItem title={$t('places')} href={Route.places()} icon={mdiMapMarkerMultipleOutline} />
+  <NavbarItem title={$t('favorites')} href={Route.favorites()} icon={mdiHeartOutline} activeIcon={mdiHeart} />
+
   {#if authManager.preferences.sharedLinks.enabled && authManager.preferences.sharedLinks.sidebarWeb}
     <NavbarItem title={$t('shared_links')} href={Route.sharedLinks()} icon={mdiLink} />
   {/if}
-
-  <NavbarItem
-    title={$t('sharing')}
-    href={Route.sharing()}
-    icon={mdiAccountMultipleOutline}
-    activeIcon={mdiAccountMultiple}
-  />
-
-  <NavbarGroup title={$t('library')} size="tiny" />
-
-  <NavbarItem title={$t('favorites')} href={Route.favorites()} icon={mdiHeartOutline} activeIcon={mdiHeart} />
-
-  <NavbarItem
-    title={$t('albums')}
-    href={Route.albums()}
-    icon={{ icon: mdiImageAlbum, flipped: true }}
-    bind:expanded={$recentAlbumsDropdown}
-  >
-    {#snippet items()}
-      <span in:fly={{ y: -20 }} class="hidden md:block">
-        <RecentAlbums />
-      </span>
-    {/snippet}
-  </NavbarItem>
 
   {#if authManager.preferences.tags.enabled && authManager.preferences.tags.sidebarWeb}
     <NavbarItem title={$t('tags')} href={Route.tags()} icon={{ icon: mdiTagMultipleOutline, flipped: true }} />

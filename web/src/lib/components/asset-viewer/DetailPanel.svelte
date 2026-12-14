@@ -27,6 +27,7 @@
   import { t } from 'svelte-i18n';
   import { slide } from 'svelte/transition';
   import { goto } from '$app/navigation';
+  import AnalysisPanel from '#lib/components/organizer/AnalysisPanel.svelte';
   import PersonSidePanel from '../faces-page/PersonSidePanel.svelte';
   import UserAvatar from '../shared-components/UserAvatar.svelte';
   import AlbumListItemDetails from './AlbumListItemDetails.svelte';
@@ -139,6 +140,7 @@
     {/if}
 
     <DetailPanelDescription {asset} {isOwner} />
+    {#if isOwner}<AnalysisPanel assetId={asset.id} />{/if}
     <DetailPanelRating {asset} {isOwner} />
     <DetailPanelPeople {asset} {isOwner} {previousRoute} />
 

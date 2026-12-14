@@ -1,0 +1,132 @@
+import { familyKeeperStore } from '#lib/stores/family-keeper.svelte.ts';
+import { render } from 'vitest-browser-svelte';
+import KeeperPanel from './KeeperPanel.svelte';
+import {
+  OrganizerRequestError,
+  organizer,
+  organizerAcceptSuggestion,
+  organizerActivityPage,
+  organizerCreateTask,
+  organizerDismissSuggestion,
+  organizerSuggestions,
+  type OrganizerStatus,
+  type Suggestion,
+} from './api';
+
+vi.mock('./api', async (original) => ({
+  ...(await original<typeof import('./api')>()),
+  organizer: vi.fn(),
+  organizerAcceptSuggestion: vi.fn(),
+  organizerActivityPage: vi.fn(),
+  organizerCreateTask: vi.fn(),
+  organizerDismissSuggestion: vi.fn(),
+  organizerSuggestions: vi.fn(),
+}));
+
+const status: OrganizerStatus = {
+  connected: true,
+  settings: {},
+  counts: [],
+  usage: [],
+  runs: [],
+  provider: { model: '', configured: true },
+};
+
+function setup() {
+  familyKeeperStore.updateContext({
+    currentAssetId: undefined,
+    selectedAssetIds: [],
+    album: undefined,
+    search: undefined,
+  });
+  vi.mocked(organizer).mockResolvedValue(status);
+  vi.mocked(organizerSuggestions).mockResolvedValue({ suggestions: [], nextCursor: null });
+  vi.mocked(organizerActivityPage).mockResolvedValue({ items: [], nextCursor: null });
+  vi.mocked(organizerAcceptSuggestion).mockResolvedValue({} as never);
+  vi.mocked(organizerDismissSuggestion).mockResolvedValue({} as never);
+}
+
+function makeSuggestion(overrides: Partial<Suggestion> & { id: string }): Suggestion {
+  return {
+    assetId: `asset-${overrides.id}`,
+    kind: 'description',
+    status: 'pending',
+    assetRevision: '10',
+    evidenceRevision: '3',
+    before: { description: null },
+    after: { description: 'A sunny picnic by the lake' },
+    lockedFields: [],
+    evidence: [{ id: 'ev-1', kind: 'visual', summary: 'Basket and blanket on grass', confidence: 'high' }],
+    createdAt: '2026-09-01T00:00:00.000Z',
+    updatedAt: '2026-09-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('KeeperPanel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setup();
+  });
+
+  it('opens the exact suggestion a preview row points to', async () => {
+    vi.mocked(organizerSuggestions).mockResolvedValue({
+      suggestions: [makeSuggestion({ id: 'one' }), makeSuggestion({ id: 'two' }), makeSuggestion({ id: 'three' })],
+      nextCursor: null,
+    });
+    const view = await render(KeeperPanel);
+    await expect.poll(() => view.getByTestId('keeper-preview-suggestion').all().length).toBe(3);
+    await view.getByTestId('keeper-preview-suggestion').nth(1).click();
+    await expect.poll(() => view.container.querySelector('[data-suggestion-id="two"]')).not.toBeNull();
+    await expect.poll(() => document.activeElement).toBe(view.container.querySelector('[data-suggestion-id="two"]'));
+  });
+
+  it('keeps a suggestion on the page when apply fails, with a reload affordance and no silent retry', async () => {
+    vi.mocked(organizerSuggestions).mockResolvedValue({
+      suggestions: [makeSuggestion({ id: 'one' })],
+      nextCursor: null,
+    });
+    vi.mocked(organizerAcceptSuggestion).mockRejectedValueOnce(
+      new OrganizerRequestError('Suggestion is no longer current (stale_revision)', 409),
+    );
+    const view = await render(KeeperPanel);
+    await expect.poll(() => view.getByTestId('keeper-preview-suggestion').all().length).toBe(1);
+    await view.getByRole('button', { name: 'Review suggestions' }).click();
+    await expect.element(view.getByRole('button', { name: 'Apply change' })).toBeInTheDocument();
+    await view.getByRole('button', { name: 'Apply change' }).click();
+    await expect.element(view.getByTestId('keeper-reload-suggestions')).toBeInTheDocument();
+    expect(view.container.querySelector('[data-suggestion-id="one"]')).not.toBeNull();
+    expect(organizerAcceptSuggestion).toHaveBeenCalledTimes(1);
+    expect(organizerDismissSuggestion).not.toHaveBeenCalled();
+    // No automatic retry happened while the failure is shown.
+    await expect.poll(() => vi.mocked(organizerAcceptSuggestion).mock.calls.length).toBe(1);
+  });
+
+  it('does not submit a task before the scope is complete or the dates are ordered', async () => {
+    const view = await render(KeeperPanel);
+    await expect.element(view.getByRole('button', { name: 'Analyze photos' })).toBeInTheDocument();
+    await view.getByRole('button', { name: 'Analyze photos' }).click();
+    await expect.element(view.getByTestId('keeper-task-composer')).toBeInTheDocument();
+    await view.getByLabelText(/^Scope/).selectOptions('date_range');
+    await view.getByRole('button', { name: 'Start task' }).click();
+    await expect
+      .element(view.getByTestId('keeper-task-form-error'))
+      .toHaveTextContent('Choose both the start date and the end date.');
+    expect(organizerCreateTask).not.toHaveBeenCalled();
+    await view.getByLabelText('From').fill('2026-02-02');
+    await view.getByLabelText('To').fill('2026-01-01');
+    await view.getByRole('button', { name: 'Start task' }).click();
+    await expect
+      .element(view.getByTestId('keeper-task-form-error'))
+      .toHaveTextContent('The end date is before the start date.');
+    expect(organizerCreateTask).not.toHaveBeenCalled();
+  });
+
+  it('shows the load error instead of an empty workspace when the worker is unreachable', async () => {
+    vi.mocked(organizer).mockRejectedValue(new OrganizerRequestError('Not found', 404));
+    const view = await render(KeeperPanel);
+    await expect.element(view.getByRole('alert')).toHaveTextContent('Not found');
+    // The structured workspace stays rendered so the error is actionable.
+    expect(view.container.querySelector('.keeper-workspace')).not.toBeNull();
+  });
+});
