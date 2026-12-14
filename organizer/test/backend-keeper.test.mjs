@@ -11,7 +11,21 @@ import {
   requestStop,
   resumeRun,
 } from "../src/keeper/session.mjs";
-import { applyPrivateEventGroups, autoAcceptFillSuggestions, changeTask, completeUndo, mutateSuggestion, prepareUndo, suggestionResult, syncCleanupSuggestions, syncSuggestions, validateTaskBody, writeProviderSettings } from "../src/family.mjs";
+import {
+  applyPrivateEventGroups,
+  autoAcceptFillSuggestions,
+  changeTask,
+  completeUndo,
+  drainSuggestionMaintenance,
+  mutateSuggestion,
+  prepareUndo,
+  suggestionResult,
+  syncCleanupSuggestions,
+  syncOwnerSuggestions,
+  syncSuggestions,
+  validateTaskBody,
+  writeProviderSettings,
+} from "../src/family.mjs";
 import { Engine } from "../src/engine.mjs";
 import { KeeperHarness } from "../src/keeper/harness.mjs";
 import { withProviderCall } from "../src/keeper/provider.mjs";
@@ -689,6 +703,66 @@ test("cleanup suggestions are review-only; acceptance trashes duplicates and und
     assert.deepEqual(await completeUndo(sql, engine, { id: owner }, change.id), { undone: true });
     assert.equal((await sql`SELECT status FROM changes WHERE id=${change.id}`)[0].status, "undone");
   } finally {
+    await cleanup(fixture_);
+  }
+});
+
+test("syncOwnerSuggestions deduplicates concurrent maintenance, bounds HTTP wait, and scopes targeted asset syncs", async (t) => {
+  if (!database) return t.skip("Set TEST_DATABASE_URL");
+  const fixture_ = await fixture();
+  const { sql, owner } = fixture_;
+  try {
+    const targetedId = randomUUID();
+    const otherId = randomUUID();
+    await sql`INSERT INTO assets(owner,id,checksum,snapshot,result,proposal,revision,status)
+      VALUES
+      (${owner},${targetedId},'sum-target','{"exifInfo":{"description":null}}','{"caption":"Target caption","evidence":[{"id":"v1","kind":"visual","text":"target"}]}',${sql.json({ patch: { description: "Target caption" }, tags: [] })},1,'analyzed'),
+      (${owner},${otherId},'sum-other','{"exifInfo":{"description":null}}','{"caption":"Other caption","evidence":[{"id":"v2","kind":"visual","text":"other"}]}',${sql.json({ patch: { description: "Other caption" }, tags: [] })},1,'analyzed')`;
+
+    const acceptCalls = [];
+    const slowEngine = {
+      stopping: false,
+      async asset(o, id) {
+        assert.equal(o.id, owner);
+        return { id, ownerId: owner, exifInfo: { description: null, latitude: null, longitude: null }, tags: [] };
+      },
+      async api(o, path, body, method) {
+        if (method === "PUT" && path.startsWith("/organizer/metadata/")) {
+          const assetId = path.split("/").pop();
+          acceptCalls.push(assetId);
+          // Slow down the second asset so whole-owner waitMs=20 returns early while draining in background.
+          if (assetId === otherId) {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+          }
+          return {};
+        }
+        return {};
+      },
+    };
+    const ownerObj = { id: owner, settings: { enabled: true, automatic: true, suggestDescriptions: true } };
+
+    // Targeted sync only materializes and auto-accepts the requested asset.
+    await syncOwnerSuggestions(sql, slowEngine, ownerObj, { assetId: targetedId, waitMs: 5000 });
+    assert.deepEqual(acceptCalls, [targetedId]);
+    const afterTarget = await sql`SELECT asset,status FROM organizer_suggestions WHERE owner=${owner} ORDER BY asset`;
+    assert.equal(afterTarget.length, 1);
+    assert.equal(afterTarget[0].asset, targetedId);
+    assert.equal(afterTarget[0].status, "accepted");
+
+    // Concurrent whole-owner syncs run only one maintenance pass, return within waitMs, and finish cleanly.
+    const started = Date.now();
+    await Promise.all([
+      syncOwnerSuggestions(sql, slowEngine, ownerObj, { waitMs: 20, cleanupMinIntervalMs: 60_000 }),
+      syncOwnerSuggestions(sql, slowEngine, ownerObj, { waitMs: 20, cleanupMinIntervalMs: 60_000 }),
+    ]);
+    assert.ok(Date.now() - started < 200, "whole-owner sync must return after waitMs without waiting for slow backlog");
+    await drainSuggestionMaintenance();
+    assert.deepEqual(acceptCalls, [targetedId, otherId], "concurrent callers must not duplicate auto-accept passes");
+    const afterAll = await sql`SELECT asset,status FROM organizer_suggestions WHERE owner=${owner}`;
+    assert.equal(afterAll.length, 2);
+    assert.equal(afterAll.every((row) => row.status === "accepted"), true);
+  } finally {
+    await drainSuggestionMaintenance();
     await cleanup(fixture_);
   }
 });

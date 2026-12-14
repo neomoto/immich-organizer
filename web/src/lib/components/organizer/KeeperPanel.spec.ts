@@ -181,4 +181,30 @@ describe('KeeperPanel', () => {
     expect(recent.element().textContent).toContain('Pier 39, San Francisco');
     expect(recent.element().textContent).toContain('16 tags');
   });
+
+  it('does not overlap polling ticks while initial load is in flight and exits Loading Keeper', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSuggestions!: (value: { suggestions: Suggestion[]; nextCursor: null }) => void;
+      vi.mocked(organizerSuggestions).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSuggestions = resolve;
+          }),
+      );
+      const view = await render(KeeperPanel);
+      await expect.element(view.getByText('Loading Keeper…')).toBeInTheDocument();
+      expect(organizer).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(organizer).toHaveBeenCalledTimes(1);
+
+      resolveSuggestions({ suggestions: [], nextCursor: null });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect.poll(() => view.container.textContent?.includes('Loading Keeper…')).toBe(false);
+      await expect.element(view.getByText('No suggestions to review')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

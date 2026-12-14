@@ -12,11 +12,10 @@ import { SearchError, SearchService } from "./search.mjs";
 import { getSchedule, KeeperScheduler, setSchedule } from "./keeper/scheduler.mjs";
 import {
   activity as familyActivity,
-  applyPrivateEventGroups,
-  autoAcceptFillSuggestions,
   changeTask,
   completeUndo,
   createTask,
+  drainSuggestionMaintenance,
   getSuggestion,
   getTask,
   getTaskAssets,
@@ -27,7 +26,7 @@ import {
   processTask,
   providerStatus,
   resetProviderSettings,
-  syncCleanupSuggestions,
+  syncOwnerSuggestions,
   writeProviderSettings,
 } from "./family.mjs";
 import { PROVIDER_MODES } from "./contracts.mjs";
@@ -301,15 +300,19 @@ async function handle(req) {
         return [200, result];
       }
       if (path === '/suggestions' && req.method === 'GET') {
-        await syncCleanupSuggestions(sql, engine, o);
-        await autoAcceptFillSuggestions(sql, engine, o);
-        await applyPrivateEventGroups(sql, engine, o);
+        const assetIdParam = url.searchParams.get('assetId') || undefined;
+        await syncOwnerSuggestions(sql, engine, o, {
+          assetId: assetIdParam || null,
+          waitMs: assetIdParam ? 10_000 : 1_000,
+          cleanupMinIntervalMs: 60_000,
+        });
         return [200, await listSuggestions(sql, o, {
           cursor: url.searchParams.get('cursor') || '0',
           limit: url.searchParams.get('limit') || 50,
           status: url.searchParams.get('status') || 'pending',
-          assetId: url.searchParams.get('assetId') || undefined,
+          assetId: assetIdParam,
           kind: url.searchParams.get('kind') || undefined,
+          skipSync: true,
         })];
       }
       const suggestionId = path.split('/')[2];
@@ -717,6 +720,6 @@ process.on("SIGTERM", async () => {
   clearInterval(catchup);
   clearInterval(embeddingCatchup);
   server.close();
-  await Promise.all([...workers, keeperWorker, familyTasks]);
+  await Promise.all([...workers, keeperWorker, familyTasks, drainSuggestionMaintenance()]);
   await sql.end();
 });

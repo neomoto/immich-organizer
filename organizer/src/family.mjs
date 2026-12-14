@@ -454,14 +454,12 @@ export async function processTask(sql, engine) {
       WHERE id=${task.id} AND status='running' AND lease_token=${leaseToken}`;
   }
   const kinds = taskKinds(task);
-  if (kinds) {
-    for (const member of members) await syncSuggestions(sql, owner, member.asset, kinds);
-  } else {
-    await syncSuggestions(sql, owner, null);
-  }
-  await syncCleanupSuggestions(sql, engine, owner);
-  await autoAcceptFillSuggestions(sql, engine, owner);
-  await applyPrivateEventGroups(sql, engine, owner);
+  await syncOwnerSuggestions(sql, engine, owner, {
+    kinds,
+    assetIds: kinds ? members.map((member) => member.asset) : null,
+    waitMs: 1000,
+    cleanupMinIntervalMs: 60_000,
+  });
   return true;
 }
 
@@ -507,6 +505,10 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
   const rows = assetId
     ? await sql`SELECT * FROM assets WHERE owner=${owner.id} AND id=${assetId} AND proposal IS NOT NULL AND result IS NOT NULL`
     : await sql`SELECT * FROM assets WHERE owner=${owner.id} AND proposal IS NOT NULL AND result IS NOT NULL ORDER BY updated_at DESC LIMIT 500`;
+  if (!rows.length) return;
+  const assetIds = rows.map((row) => row.id);
+  const existingRows = await sql`SELECT asset,kind,evidence_revision FROM organizer_suggestions WHERE owner=${owner.id} AND asset=ANY(${assetIds})`;
+  const existingKeys = new Set(existingRows.map((row) => `${row.asset}:${row.kind}:${row.evidence_revision}`));
   for (const row of rows) {
     const proposal = json(row.proposal, {});
     const patch = json(proposal.patch, {});
@@ -523,8 +525,8 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
     const evidence = json(row.result?.evidence, []);
     const evidenceRevision = createHash("sha256").update(JSON.stringify({ result: row.result, proposal })).digest("hex");
     for (const candidate of candidates) {
-      const existing = await sql`SELECT id FROM organizer_suggestions WHERE owner=${owner.id} AND asset=${row.id} AND kind=${candidate.kind} AND evidence_revision=${evidenceRevision}`;
-      if (!existing.length) {
+      const key = `${row.id}:${candidate.kind}:${evidenceRevision}`;
+      if (!existingKeys.has(key)) {
         await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
           VALUES(${suggestionId(owner.id,row.id,row.revision,candidate.kind)},${owner.id},${row.id},${candidate.kind},'pending',${row.revision},${evidenceRevision},${sql.json(candidate.before)},${sql.json(candidate.after)},${sql.json(candidate.locks)},${sql.json(Array.isArray(evidence) ? evidence : [])})
           ON CONFLICT(id) DO UPDATE SET
@@ -536,6 +538,7 @@ export async function syncSuggestions(sql, owner, assetId = null, kinds = APPLIA
             evidence=excluded.evidence,
             status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
             updated_at=now()`;
+        existingKeys.add(key);
         // Fresh evidence supersedes older pending suggestions of the same kind;
         // dismissed rows resurface only through the upsert above when their
         // evidence actually changes.
@@ -558,10 +561,15 @@ function fillsOnlyEmptyFields(before, after) {
   return keys.length > 0 && keys.every((key) => emptyValue(before[key]));
 }
 
-export async function autoAcceptFillSuggestions(sql, engine, owner) {
+export async function autoAcceptFillSuggestions(sql, engine, owner, { assetId = null, maxItems = Infinity, maxMs = Infinity } = {}) {
   if (owner.settings?.enabled === false || owner.settings?.automatic !== true) return;
-  const rows = await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner.id} AND status='pending'`;
+  const rows = assetId
+    ? await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner.id} AND status='pending' AND asset=${assetId} ORDER BY updated_at DESC`
+    : await sql`SELECT * FROM organizer_suggestions WHERE owner=${owner.id} AND status='pending' ORDER BY updated_at DESC`;
+  const deadline = Number.isFinite(maxMs) ? Date.now() + maxMs : Infinity;
+  let attempted = 0;
   for (const row of rows) {
+    if (engine?.stopping || attempted >= maxItems || Date.now() >= deadline) break;
     // Only review-safe kinds self-apply; destructive cleanup and kinds
     // without an owner never join the automatic path.
     if (!APPLIABLE_KINDS.has(row.kind)) continue;
@@ -570,6 +578,7 @@ export async function autoAcceptFillSuggestions(sql, engine, owner) {
       // same suggestDescriptions switch that generates them gates the add.
       if (owner.settings?.suggestDescriptions === false) continue;
     } else if (!fillsOnlyEmptyFields(json(row.before_value, {}), json(row.after_value, {}))) continue;
+    attempted += 1;
     try {
       await mutateSuggestion(sql, engine, owner, row.id, {
         expectedRevision: String(row.asset_revision),
@@ -598,6 +607,8 @@ export async function syncCleanupSuggestions(sql, engine, owner) {
   }
   if (!Array.isArray(groups)) return;
   const live = [];
+  const prepared = [];
+  const referencedIds = new Set();
   for (const group of groups) {
     const assets = (Array.isArray(group?.assets) ? group.assets : [])
       .filter((asset) => asset?.id && asset.ownerId === owner.id && !asset.isTrashed && !asset.deletedAt);
@@ -613,32 +624,44 @@ export async function syncCleanupSuggestions(sql, engine, owner) {
       keepAssetId: keep.id,
       trashAssetIds: assets.filter((asset) => asset.id !== keep.id).map((asset) => asset.id).sort(),
     };
-    const known = await sql`SELECT id,revision FROM assets WHERE owner=${owner.id} AND id=ANY(${membership.trashAssetIds.concat([membership.keepAssetId])})`;
-    if (!known.length) continue;
-    // Prefer the kept asset as the review anchor when the Organizer knows it.
-    const anchor = known.find((row) => row.id === membership.keepAssetId) || known[0];
-    const evidenceRevision = createHash("sha256").update(JSON.stringify(membership)).digest("hex");
-    const id = cleanupSuggestionId(owner.id, group.duplicateId);
-    const existing = await sql`SELECT id FROM organizer_suggestions WHERE owner=${owner.id} AND id=${id} AND evidence_revision=${evidenceRevision}`;
-    if (existing.length) continue;
-    const keepName = keep.originalFileName || membership.keepAssetId;
-    const evidence = [{
-      id: group.duplicateId,
-      text: `Immich grouped ${assets.length} duplicate photos; keeping ${keepName} and trashing the rest`,
-      url: null,
-    }];
-    await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
-      VALUES(${id},${owner.id},${anchor.id},'cleanup','pending',${anchor.revision},${evidenceRevision},${sql.json({})},${sql.json(membership)},'[]',${sql.json(evidence)})
-      ON CONFLICT(id) DO UPDATE SET
-        asset=excluded.asset,
-        asset_revision=excluded.asset_revision,
-        evidence_revision=excluded.evidence_revision,
-        before_value=excluded.before_value,
-        after_value=excluded.after_value,
-        locked_fields=excluded.locked_fields,
-        evidence=excluded.evidence,
-        status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
-        updated_at=now()`;
+    const memberIds = membership.trashAssetIds.concat([membership.keepAssetId]);
+    for (const memberId of memberIds) referencedIds.add(memberId);
+    prepared.push({ group, keep, membership, memberIds });
+  }
+  if (prepared.length) {
+    const knownRows = await sql`SELECT id,revision FROM assets WHERE owner=${owner.id} AND id=ANY(${[...referencedIds]})`;
+    const knownById = new Map(knownRows.map((row) => [row.id, row]));
+    const existingRows = await sql`SELECT id,evidence_revision FROM organizer_suggestions WHERE owner=${owner.id} AND kind='cleanup'`;
+    const existingById = new Map(existingRows.map((row) => [row.id, row.evidence_revision]));
+    for (const { group, keep, membership, memberIds } of prepared) {
+      if (engine?.stopping) break;
+      const known = memberIds.map((memberId) => knownById.get(memberId)).filter(Boolean);
+      if (!known.length) continue;
+      // Prefer the kept asset as the review anchor when the Organizer knows it.
+      const anchor = knownById.get(membership.keepAssetId) || known[0];
+      const evidenceRevision = createHash("sha256").update(JSON.stringify(membership)).digest("hex");
+      const id = cleanupSuggestionId(owner.id, group.duplicateId);
+      if (existingById.get(id) === evidenceRevision) continue;
+      const keepName = keep.originalFileName || membership.keepAssetId;
+      const evidence = [{
+        id: group.duplicateId,
+        text: `Immich grouped ${memberIds.length} duplicate photos; keeping ${keepName} and trashing the rest`,
+        url: null,
+      }];
+      await sql`INSERT INTO organizer_suggestions(id,owner,asset,kind,status,asset_revision,evidence_revision,before_value,after_value,locked_fields,evidence)
+        VALUES(${id},${owner.id},${anchor.id},'cleanup','pending',${anchor.revision},${evidenceRevision},${sql.json({})},${sql.json(membership)},'[]',${sql.json(evidence)})
+        ON CONFLICT(id) DO UPDATE SET
+          asset=excluded.asset,
+          asset_revision=excluded.asset_revision,
+          evidence_revision=excluded.evidence_revision,
+          before_value=excluded.before_value,
+          after_value=excluded.after_value,
+          locked_fields=excluded.locked_fields,
+          evidence=excluded.evidence,
+          status=CASE WHEN organizer_suggestions.status='accepted' THEN 'accepted' ELSE 'pending' END,
+          updated_at=now()`;
+      existingById.set(id, evidenceRevision);
+    }
   }
   // Groups Immich no longer reports are resolved; their pending suggestions
   // must not keep asking for a destructive review.
@@ -667,6 +690,7 @@ export async function applyPrivateEventGroups(sql, engine, owner) {
   const grouped = new Map(events.map((event) => [event.id, new Set(Array.isArray(event.data?.assetIds) ? event.data.assetIds : [])]));
   const interrupted = new Set((await sql`SELECT DISTINCT asset FROM changes WHERE owner=${owner.id} AND kind='album' AND status='pending'`).map((row) => row.asset));
   for (const row of rows) {
+    if (engine?.stopping) break;
     const key = eventKey(owner.id, json(row.result, {}), row.provenance);
     if (!key) continue;
     if (grouped.get(key)?.has(row.id) && !interrupted.has(row.id)) continue;
@@ -680,10 +704,79 @@ export async function applyPrivateEventGroups(sql, engine, owner) {
   }
 }
 
-export async function listSuggestions(sql, owner, { cursor = "0", limit = 50, status = "pending", assetId: assetIdValue, kind } = {}) {
+const inFlightSuggestionMaintenance = new Map();
+const lastCleanupSyncByOwner = new Map();
+
+/**
+ * Coordinate suggestion sync, duplicate cleanup, auto-accept, and private event
+ * grouping on a single-flight per-owner path so concurrent polls and task ticks
+ * never pile up lock contention on `organizer_suggestions`.
+ */
+export async function syncOwnerSuggestions(
+  sql,
+  engine,
+  owner,
+  { assetId = null, waitMs = 1000, cleanupMinIntervalMs = 60_000, kinds = null, assetIds = null } = {},
+) {
+  if (assetId) {
+    await syncSuggestions(sql, owner, assetId);
+    await autoAcceptFillSuggestions(sql, engine, owner, { assetId, maxItems: 10, maxMs: 5000 });
+    return;
+  }
+  if (inFlightSuggestionMaintenance.has(owner.id)) return;
+  const maintenance = (async () => {
+    try {
+      if (kinds && Array.isArray(assetIds)) {
+        for (const memberAssetId of assetIds) {
+          if (engine?.stopping) break;
+          await syncSuggestions(sql, owner, memberAssetId, kinds);
+        }
+      } else {
+        await syncSuggestions(sql, owner, null);
+      }
+      const lastCleanup = lastCleanupSyncByOwner.get(owner.id) || 0;
+      if (!cleanupMinIntervalMs || Date.now() - lastCleanup >= cleanupMinIntervalMs) {
+        lastCleanupSyncByOwner.set(owner.id, Date.now());
+        await syncCleanupSuggestions(sql, engine, owner);
+      }
+      await autoAcceptFillSuggestions(sql, engine, owner);
+      await applyPrivateEventGroups(sql, engine, owner);
+    } catch (error) {
+      console.error("Suggestion maintenance failed:", error);
+    }
+  })().finally(() => {
+    if (inFlightSuggestionMaintenance.get(owner.id) === maintenance) {
+      inFlightSuggestionMaintenance.delete(owner.id);
+    }
+  });
+  inFlightSuggestionMaintenance.set(owner.id, maintenance);
+  if (waitMs === Infinity) {
+    await maintenance;
+    return;
+  }
+  if (waitMs > 0) {
+    let timer;
+    try {
+      await Promise.race([
+        maintenance,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export async function drainSuggestionMaintenance() {
+  await Promise.allSettled([...inFlightSuggestionMaintenance.values()]);
+}
+
+export async function listSuggestions(sql, owner, { cursor = "0", limit = 50, status = "pending", assetId: assetIdValue, kind, skipSync = false } = {}) {
   if (status && !SUGGESTION_STATUSES.has(status)) throw new InvalidRequest("Invalid suggestion status");
   if (kind && !SUGGESTION_KINDS.has(kind)) throw new InvalidRequest("Invalid suggestion kind");
-  await syncSuggestions(sql, owner, assetIdValue || null);
+  if (!skipSync) await syncSuggestions(sql, owner, assetIdValue || null);
   const parsedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
   const offset = Math.max(0, Number(cursor) || 0);
   // L-01: suggestions whose cached asset vanished are not listed.

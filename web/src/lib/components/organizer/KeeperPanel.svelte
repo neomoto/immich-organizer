@@ -447,33 +447,33 @@
         needsConnect = true;
         return;
       }
-      const nextSuggestions = await organizerSuggestions({ status: 'pending', limit: 100 });
+      settings = nextStatus;
+      applySettings(nextStatus.settings);
+      needsConnect = false;
+      const [nextSuggestions, firstActivityPage] = await Promise.all([
+        organizerSuggestions({ status: 'pending', limit: 100 }),
+        organizerActivityPage(undefined, 100),
+      ]);
       if (generation !== loadGeneration) {
         return;
       }
       suggestions = nextSuggestions.suggestions;
-      const collected: ActivityItem[] = [];
-      let activityCursor: string | undefined;
+      const collected: ActivityItem[] = [...firstActivityPage.items];
+      let activityCursor = firstActivityPage.nextCursor ?? undefined;
       // Follow activity pages so the task collection is complete instead of
       // stopping at the first 100 mixed rows.
-      for (let pages = 0; pages < 10; pages += 1) {
+      for (let pages = 1; pages < 10 && activityCursor; pages += 1) {
         const activityPage = await organizerActivityPage(activityCursor, 100);
         if (generation !== loadGeneration) {
           return;
         }
         collected.push(...activityPage.items);
-        if (!activityPage.nextCursor) {
-          break;
-        }
-        activityCursor = activityPage.nextCursor;
+        activityCursor = activityPage.nextCursor ?? undefined;
       }
       activity = collected;
       tasks = collected
         .filter((item): item is Extract<ActivityItem, { kind: 'task' }> => item.kind === 'task')
         .map((item) => item.task);
-      settings = nextStatus;
-      applySettings(nextStatus.settings);
-      needsConnect = false;
       if (!selectedTaskId && tasks[0]) {
         await selectTask(tasks[0].id);
       } else {
@@ -775,7 +775,7 @@
     }
     void load();
     const timer = setInterval(() => {
-      if (tab === 'Tasks' || tab === 'Overview') {
+      if ((tab === 'Tasks' || tab === 'Overview') && !loading) {
         void load();
       }
     }, 8000);
