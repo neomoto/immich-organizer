@@ -103,30 +103,48 @@ export class TagService extends BaseService {
       }
     }
 
-    const results = await this.tagRepository.upsertAssetIds(items);
-    for (const assetId of new Set(results.map((item) => item.assetId))) {
-      await this.updateTags(assetId);
+    const updatedAssetIds = await this.withAssetTagLocks([...assetIds], async () => {
+      const results = await this.tagRepository.upsertAssetIds(items);
+      const changedAssetIds = [...new Set(results.map((item) => item.assetId))];
+      for (const assetId of changedAssetIds) {
+        await this.updateTags(assetId);
+      }
+      return { count: results.length, changedAssetIds };
+    });
+
+    for (const assetId of updatedAssetIds.changedAssetIds) {
       await this.eventRepository.emit('AssetTag', { assetId, userId: auth.user.id });
     }
 
-    return { count: results.length };
+    return { count: updatedAssetIds.count };
   }
 
   async addAssets(auth: AuthDto, id: string, dto: BulkIdsDto): Promise<BulkIdResponseDto[]> {
     await this.requireAccess({ auth, permission: Permission.TagAsset, ids: [id] });
 
-    const results = await addAssets(
-      auth,
-      { access: this.accessRepository, bulk: this.tagRepository },
-      { parentId: id, assetIds: dto.ids, permission: Permission.AssetUpdate },
-    );
+    const results = await this.withAssetTagLocks(dto.ids, async () => {
+      const bulkResults = await addAssets(
+        auth,
+        { access: this.accessRepository, bulk: this.tagRepository },
+        { parentId: id, assetIds: dto.ids, permission: Permission.AssetUpdate },
+      );
+
+      for (const { id: assetId, success } of bulkResults) {
+        if (!success) {
+          continue;
+        }
+
+        await this.updateTags(assetId);
+      }
+
+      return bulkResults;
+    });
 
     for (const { id: assetId, success } of results) {
       if (!success) {
         continue;
       }
 
-      await this.updateTags(assetId);
       await this.eventRepository.emit('AssetTag', { assetId, userId: auth.user.id });
     }
 
@@ -136,18 +154,29 @@ export class TagService extends BaseService {
   async removeAssets(auth: AuthDto, id: string, dto: BulkIdsDto): Promise<BulkIdResponseDto[]> {
     await this.requireAccess({ auth, permission: Permission.TagAsset, ids: [id] });
 
-    const results = await removeAssets(
-      auth,
-      { access: this.accessRepository, bulk: this.tagRepository },
-      { parentId: id, assetIds: dto.ids, canAlwaysRemove: Permission.TagDelete },
-    );
+    const results = await this.withAssetTagLocks(dto.ids, async () => {
+      const bulkResults = await removeAssets(
+        auth,
+        { access: this.accessRepository, bulk: this.tagRepository },
+        { parentId: id, assetIds: dto.ids, canAlwaysRemove: Permission.TagDelete },
+      );
+
+      for (const { id: assetId, success } of bulkResults) {
+        if (!success) {
+          continue;
+        }
+
+        await this.updateTags(assetId);
+      }
+
+      return bulkResults;
+    });
 
     for (const { id: assetId, success } of results) {
       if (!success) {
         continue;
       }
 
-      await this.updateTags(assetId);
       await this.eventRepository.emit('AssetUntag', { assetId });
     }
 
@@ -158,6 +187,12 @@ export class TagService extends BaseService {
   async handleTagCleanup() {
     await this.tagRepository.deleteEmptyTags();
     return JobStatus.Success;
+  }
+
+  private withAssetTagLocks<T>(assetIds: string[], callback: () => Promise<T>): Promise<T> {
+    return typeof this.assetRepository.withMetadataLocks === 'function'
+      ? this.assetRepository.withMetadataLocks(assetIds, callback)
+      : callback();
   }
 
   private findOrFail(id: string) {

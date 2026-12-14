@@ -314,6 +314,37 @@ describe(TagService.name, () => {
       expect(mocks.tag.getAssetIds).toHaveBeenCalledWith('tag-1', ['asset-1', 'asset-2']);
       expect(mocks.tag.addAssetIds).toHaveBeenCalledWith('tag-1', ['asset-2']);
     });
+
+    it('should serialize addAssets and updateTags under withMetadataLocks before emitting AssetTag', async () => {
+      const order: string[] = [];
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['asset-1']));
+      mocks.tag.getAssetIds.mockResolvedValue(new Set());
+      mocks.asset.withMetadataLocks.mockImplementation(async (ids, callback) => {
+        order.push(`lock:${ids.join(',')}`);
+        const result = await callback();
+        order.push('unlock');
+        return result;
+      });
+      mocks.tag.addAssetIds.mockImplementation(() => {
+        order.push('addAssetIds');
+        return Promise.resolve();
+      });
+      mocks.asset.getForUpdateTags.mockResolvedValue({ tags: [{ value: 'tag-1' }] });
+      mocks.asset.upsertExif.mockImplementation(() => {
+        order.push('upsertExif');
+        return Promise.resolve();
+      });
+      mocks.event.emit.mockImplementation(() => {
+        order.push('emit');
+        return Promise.resolve();
+      });
+
+      await expect(sut.addAssets(authStub.admin, 'tag-1', { ids: ['asset-1'] })).resolves.toEqual([
+        { id: 'asset-1', success: true },
+      ]);
+
+      expect(order).toEqual(['lock:asset-1', 'addAssetIds', 'upsertExif', 'unlock', 'emit']);
+    });
   });
 
   describe('removeAssets', () => {
@@ -344,6 +375,36 @@ describe(TagService.name, () => {
 
       expect(mocks.tag.getAssetIds).toHaveBeenCalledWith('tag-1', ['asset-1', 'asset-2']);
       expect(mocks.tag.removeAssetIds).toHaveBeenCalledWith('tag-1', ['asset-1']);
+    });
+
+    it('should serialize removeAssets and updateTags under withMetadataLocks before emitting AssetUntag', async () => {
+      const order: string[] = [];
+      mocks.tag.getAssetIds.mockResolvedValue(new Set(['asset-1']));
+      mocks.asset.withMetadataLocks.mockImplementation(async (ids, callback) => {
+        order.push(`lock:${ids.join(',')}`);
+        const result = await callback();
+        order.push('unlock');
+        return result;
+      });
+      mocks.tag.removeAssetIds.mockImplementation(() => {
+        order.push('removeAssetIds');
+        return Promise.resolve();
+      });
+      mocks.asset.getForUpdateTags.mockResolvedValue({ tags: [] });
+      mocks.asset.upsertExif.mockImplementation(() => {
+        order.push('upsertExif');
+        return Promise.resolve();
+      });
+      mocks.event.emit.mockImplementation(() => {
+        order.push('emit');
+        return Promise.resolve();
+      });
+
+      await expect(sut.removeAssets(authStub.admin, 'tag-1', { ids: ['asset-1'] })).resolves.toEqual([
+        { id: 'asset-1', success: true },
+      ]);
+
+      expect(order).toEqual(['lock:asset-1', 'removeAssetIds', 'upsertExif', 'unlock', 'emit']);
     });
   });
 

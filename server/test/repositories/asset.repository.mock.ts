@@ -11,6 +11,7 @@ export const newAssetRepositoryMock = (): Mocked<RepositoryInterface<AssetReposi
     updateDateTimeOriginal: vitest.fn().mockResolvedValue([]),
     unlockProperties: vitest.fn().mockResolvedValue([]),
     withMetadataLock: vitest.fn().mockImplementation((_id, callback) => callback()),
+    withMetadataLocks: vitest.fn().mockImplementation((_ids, callback) => callback()),
     upsertJobStatus: vitest.fn(),
     getForCopy: vitest.fn(),
     getByDayOfYear: vitest.fn(),

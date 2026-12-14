@@ -376,11 +376,33 @@ export class AssetRepository {
     );
   }
 
-  private async withMetadataLocks<T>(assetIds: string[], callback: () => Promise<T>): Promise<T> {
-    const ids = [...new Set(assetIds)].sort();
-    const acquire = (index: number): Promise<T> =>
-      index >= ids.length ? callback() : this.withMetadataLock(ids[index], () => acquire(index + 1));
-    return acquire(0);
+  async withMetadataLocks<T>(assetIds: string[], callback: () => Promise<T>): Promise<T> {
+    const held = this.metadataLocks.getStore();
+    const toLock = [...new Set(assetIds)].filter((assetId) => !held?.has(assetId)).sort();
+    if (toLock.length === 0) {
+      return callback();
+    }
+
+    return this.db.connection().execute(async (connection) => {
+      const acquired: string[] = [];
+      try {
+        for (const assetId of toLock) {
+          const key = `immich-organizer-metadata:${assetId}`;
+          await sql`SELECT pg_advisory_lock(hashtextextended(${key}, 0))`.execute(connection);
+          acquired.push(assetId);
+        }
+        const next = new Map(held);
+        for (const assetId of acquired) {
+          next.set(assetId, connection);
+        }
+        return await this.metadataLocks.run(next, () => callback());
+      } finally {
+        for (const assetId of acquired.toReversed()) {
+          const key = `immich-organizer-metadata:${assetId}`;
+          await sql`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`.execute(connection);
+        }
+      }
+    });
   }
 
   @GenerateSql({ params: [DummyValue.UUID, ['description']] })
