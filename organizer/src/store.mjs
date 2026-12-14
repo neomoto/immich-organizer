@@ -300,6 +300,12 @@ export async function connect(url, migrationAttempt = 0) {
   await sql`CREATE INDEX IF NOT EXISTS asset_embeddings_claim_idx ON asset_embeddings(status, next_at)`;
   await sql`INSERT INTO organizer_schema(version) VALUES(7) ON CONFLICT DO NOTHING`;
   }
+  const seriesIndexMigrationNeeded = !(await sql`SELECT version FROM organizer_schema WHERE version=8`).length;
+  if (seriesIndexMigrationNeeded) {
+  await sql`CREATE INDEX IF NOT EXISTS assets_owner_capture_time_idx
+    ON assets(owner, (coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt')))`;
+  await sql`INSERT INTO organizer_schema(version) VALUES(8) ON CONFLICT DO NOTHING`;
+  }
   // Task leases and revisit bookkeeping postdate schema version 6; existing
   // databases get the same additive columns on every idempotent connect.
   await sql`ALTER TABLE organizer_tasks ADD COLUMN IF NOT EXISTS lease_token uuid`;

@@ -40,6 +40,40 @@ function needsDeepAnalysis(asset, row) {
   return !hasVerifiedGps(asset, row) || !hasVerifiedDate(asset, row) || Boolean(row?.facts?.note) || docLike;
 }
 
+const SERIES_TEXT_WINDOW_MS = 2 * 60 * 60 * 1000;
+const SERIES_VISUAL_WINDOW_MS = 15 * 60 * 1000;
+
+export function captureTimeIso(asset, row) {
+  const candidates = [
+    asset?.exifInfo?.dateTimeOriginal,
+    row?.snapshot?.exifInfo?.dateTimeOriginal,
+    asset?.fileCreatedAt,
+    row?.snapshot?.fileCreatedAt,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === "string" && raw.length >= 10 && Number.isFinite(Date.parse(raw))) {
+      return raw;
+    }
+  }
+  return "";
+}
+
+function finiteGps(exifInfo) {
+  const lat = exifInfo?.latitude;
+  const lon = exifInfo?.longitude;
+  if (lat === null || lat === undefined || lon === null || lon === undefined) return null;
+  const latitude = Number(lat);
+  const longitude = Number(lon);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  return {
+    latitude,
+    longitude,
+    ...(exifInfo.city ? { city: exifInfo.city } : {}),
+    ...(exifInfo.state ? { state: exifInfo.state } : {}),
+    ...(exifInfo.country ? { country: exifInfo.country } : {}),
+  };
+}
+
 function adaptiveEffort(configuredEffort, deep) {
   if (!configuredEffort || deep) return configuredEffort;
   if (configuredEffort === "xhigh" || configuredEffort === "high") return "medium";
@@ -345,8 +379,72 @@ export class Engine {
       await rm(media.directory, { recursive: true, force: true });
     }
   }
+  async temporalNeighbors(o, row, a) {
+    const targetIso = captureTimeIso(a, row);
+    if (!targetIso) return [];
+    const targetMs = Date.parse(targetIso);
+    const dayPrefix = targetIso.slice(0, 10);
+    const dayStart = `${dayPrefix}T00:00:00`;
+    const dayEnd = `${dayPrefix}T23:59:59.999Z`;
+    const peers = await this.sql`
+      (SELECT id, snapshot, result,
+        coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') AS capture_time
+      FROM assets
+      WHERE owner=${o.id} AND id<>${a.id}
+        AND snapshot->>'type'='IMAGE'
+        AND coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') >= ${dayStart}
+        AND coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') < ${targetIso}
+      ORDER BY coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') DESC
+      LIMIT 2)
+      UNION ALL
+      (SELECT id, snapshot, result,
+        coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') AS capture_time
+      FROM assets
+      WHERE owner=${o.id} AND id<>${a.id}
+        AND snapshot->>'type'='IMAGE'
+        AND coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') >= ${targetIso}
+        AND coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') <= ${dayEnd}
+      ORDER BY coalesce(snapshot->'exifInfo'->>'dateTimeOriginal', snapshot->>'fileCreatedAt') ASC
+      LIMIT 2)
+    `;
+    const results = [];
+    for (const peer of peers) {
+      const peerMs = Date.parse(peer.capture_time);
+      if (!Number.isFinite(peerMs) || Math.abs(peerMs - targetMs) > SERIES_TEXT_WINDOW_MS) continue;
+      let peerAsset;
+      try {
+        peerAsset = await this.asset(o, peer.id);
+      } catch {
+        continue;
+      }
+      const exifGps = finiteGps(peerAsset?.exifInfo) || finiteGps(peer.snapshot?.exifInfo);
+      const analyzed = peer.result
+        ? {
+            caption: String(peer.result.caption || "").slice(0, 260),
+            location: peer.result.location?.name || null,
+            event: peer.result.event || null,
+            tags: Array.isArray(peer.result.tags) ? peer.result.tags.slice(0, 8) : [],
+          }
+        : null;
+      results.push({
+        id: peer.id,
+        relation: peerMs < targetMs ? "previous" : "next",
+        minutesOffset: Math.round((peerMs - targetMs) / 60_000),
+        captureTime: peer.capture_time,
+        filename: peerAsset?.originalFileName || peer.snapshot?.originalFileName || null,
+        ...(exifGps ? { exifGps } : {}),
+        ...(analyzed ? { analyzed } : {}),
+      });
+    }
+    return results.sort((left, right) => {
+      const diff = Math.abs(left.minutesOffset) - Math.abs(right.minutesOffset);
+      if (diff !== 0) return diff;
+      if (left.relation === right.relation) return 0;
+      return left.relation === "previous" ? -1 : 1;
+    });
+  }
   async context(o, row, a) {
-    const group = row.provenance.group;
+    const group = row.provenance?.group;
     const peers = group
       ? await this
           .sql`(SELECT id,provenance,checksum FROM assets WHERE owner=${o.id} AND id<>${a.id}
@@ -360,12 +458,14 @@ export class Engine {
     for (const peer of peers) {
       try { await this.asset(o, peer.id); visiblePeers.push(peer); } catch { /* omit newly hidden/unavailable context */ }
     }
+    const seriesNeighbors = await this.temporalNeighbors(o, row, a);
     return {
       filename: a.originalFileName,
       currentMetadata: a.exifInfo,
       source: row.provenance,
       manualFacts: row.facts,
       neighbors: visiblePeers.map((p) => ({ id: p.id, source: { ...p.provenance, checksum: p.checksum } })),
+      ...(seriesNeighbors.length ? { seriesNeighbors } : {}),
       knownPeople: (a.people || []).filter((p) => p.name).map((p) => p.name),
       videoDuration: a.duration,
     };
@@ -422,22 +522,54 @@ export class Engine {
       WHERE owner=${row.owner} AND id=${row.id} AND lease_token=${leaseToken}`;
   }
 
-  async claimBatchPeers(ownerId, excludeId, extraLimit, leaseToken) {
+  async claimBatchPeers(ownerId, excludeId, extraLimit, leaseToken, targetCaptureTime = "") {
     if (extraLimit < 1) return [];
-    return this.sql`WITH candidate AS (
-      SELECT a.owner, a.id FROM assets a
-      WHERE a.owner=${ownerId} AND a.id<>${excludeId}
-        AND a.status='pending' AND a.next_at<=now()
-        AND a.result IS NULL AND a.attempts=0
-        AND coalesce(a.facts, '{}'::jsonb)='{}'::jsonb
-        AND a.snapshot->>'type'='IMAGE'
-        AND (a.snapshot->'exifInfo'->>'latitude') IS NOT NULL
-        AND (a.snapshot->'exifInfo'->>'longitude') IS NOT NULL
-        AND (a.snapshot->'exifInfo'->>'dateTimeOriginal') IS NOT NULL
-      ORDER BY a.next_at FOR UPDATE OF a SKIP LOCKED LIMIT ${extraLimit}
-    )
-    UPDATE assets AS target SET status='running', lease_token=${leaseToken}, lease_until=now()+interval '15 minutes'
-    FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING target.*`;
+    const claimed = [];
+    if (typeof targetCaptureTime === "string" && targetCaptureTime.length >= 10) {
+      const dayPrefix = targetCaptureTime.slice(0, 10);
+      const dayStart = `${dayPrefix}T00:00:00`;
+      const dayEnd = `${dayPrefix}T23:59:59.999Z`;
+      const sameDayRows = await this.sql`WITH candidate AS (
+        SELECT a.owner, a.id FROM assets a
+        WHERE a.owner=${ownerId} AND a.id<>${excludeId}
+          AND a.status='pending' AND a.next_at<=now()
+          AND a.result IS NULL AND a.attempts=0
+          AND coalesce(a.facts, '{}'::jsonb)='{}'::jsonb
+          AND a.snapshot->>'type'='IMAGE'
+          AND (a.snapshot->'exifInfo'->>'latitude') IS NOT NULL
+          AND (a.snapshot->'exifInfo'->>'longitude') IS NOT NULL
+          AND (a.snapshot->'exifInfo'->>'dateTimeOriginal') IS NOT NULL
+          AND coalesce(a.snapshot->'exifInfo'->>'dateTimeOriginal', a.snapshot->>'fileCreatedAt') >= ${dayStart}
+          AND coalesce(a.snapshot->'exifInfo'->>'dateTimeOriginal', a.snapshot->>'fileCreatedAt') <= ${dayEnd}
+        ORDER BY coalesce(a.snapshot->'exifInfo'->>'dateTimeOriginal', a.snapshot->>'fileCreatedAt') ASC
+        FOR UPDATE OF a SKIP LOCKED LIMIT ${extraLimit}
+      )
+      UPDATE assets AS target SET status='running', lease_token=${leaseToken}, lease_until=now()+interval '15 minutes'
+      FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING target.*`;
+      claimed.push(...sameDayRows);
+    }
+    const remaining = extraLimit - claimed.length;
+    if (remaining > 0) {
+      const excludeIds = [excludeId, ...claimed.map((r) => r.id)];
+      const fallbackRows = await this.sql`WITH candidate AS (
+        SELECT a.owner, a.id FROM assets a
+        WHERE a.owner=${ownerId} AND NOT (a.id = ANY(${excludeIds}))
+          AND a.status='pending' AND a.next_at<=now()
+          AND a.result IS NULL AND a.attempts=0
+          AND coalesce(a.facts, '{}'::jsonb)='{}'::jsonb
+          AND a.snapshot->>'type'='IMAGE'
+          AND (a.snapshot->'exifInfo'->>'latitude') IS NOT NULL
+          AND (a.snapshot->'exifInfo'->>'longitude') IS NOT NULL
+          AND (a.snapshot->'exifInfo'->>'dateTimeOriginal') IS NOT NULL
+        ORDER BY a.next_at FOR UPDATE OF a SKIP LOCKED LIMIT ${remaining}
+      )
+      UPDATE assets AS target SET status='running', lease_token=${leaseToken}, lease_until=now()+interval '15 minutes'
+      FROM candidate WHERE target.owner=candidate.owner AND target.id=candidate.id RETURNING target.*`;
+      for (const row of fallbackRows) {
+        if (!claimed.some((existing) => existing.id === row.id)) claimed.push(row);
+      }
+    }
+    return claimed.slice(0, extraLimit);
   }
 
   async work(ownerId = null) {
@@ -473,7 +605,7 @@ export class Engine {
 
       // Multi-photo batching fast path for already-geotagged IMAGE assets.
       if (!result && a.type === "IMAGE" && !deep && batchLimit > 1 && this.config.vision?.key) {
-        extraRows = await this.claimBatchPeers(o.id, a.id, batchLimit - 1, leaseToken);
+        extraRows = await this.claimBatchPeers(o.id, a.id, batchLimit - 1, leaseToken, captureTimeIso(a, row));
         if (extraRows.length > 0) {
           const candidates = [{ row, asset: a, context }];
           for (const peerRow of extraRows) {
@@ -507,6 +639,14 @@ export class Engine {
               }
             }
             if (batchItems.length >= 2) {
+              batchItems.sort((left, right) => {
+                const leftTime = captureTimeIso(left.asset, left.row);
+                const rightTime = captureTimeIso(right.asset, right.row);
+                if (!leftTime && !rightTime) return 0;
+                if (!leftTime) return 1;
+                if (!rightTime) return -1;
+                return leftTime.localeCompare(rightTime);
+              });
               const batchConfig = {
                 ...this.config.vision,
                 reasoningEffort: adaptiveEffort(this.config.vision.reasoningEffort, false),
@@ -573,6 +713,7 @@ export class Engine {
             includeDetails: false,
             maxDimension: deep ? 1280 : 1024,
           });
+          const attachedIds = new Set([a.id]);
           // Attach 1 independent neighbor frame only when capture date is missing.
           if (!dateVerified) {
             for (const neighbor of context.neighbors.filter(n => n.source.verified && n.source.captureDate).slice(0, 1)) {
@@ -580,8 +721,41 @@ export class Engine {
                 const peer = await this.asset(o, neighbor.id);
                 if (peer.type === "VIDEO") continue;
                 const [image] = await this.images(o, peer, { includeDetails: false, maxDimension: 768 });
+                attachedIds.add(peer.id);
                 images.push({ ...image, label: { role: "neighbor", assetId: peer.id, source: neighbor.source } });
               } catch { neighbor.previewUnavailable = true; }
+            }
+          }
+          // Attach up to 2 close-in-time series frames (prev/next <= 15 min) for deep single-photo analysis.
+          if (deep && Array.isArray(context.seriesNeighbors) && context.seriesNeighbors.length) {
+            const withinVisualWindow = context.seriesNeighbors.filter(
+              (n) => Math.abs(n.minutesOffset) <= SERIES_VISUAL_WINDOW_MS / 60_000 && !attachedIds.has(n.id),
+            );
+            const picked = [
+              withinVisualWindow.find((n) => n.relation === "previous"),
+              withinVisualWindow.find((n) => n.relation === "next"),
+            ].filter(Boolean);
+            for (const neighbor of picked) {
+              attachedIds.add(neighbor.id);
+              try {
+                const peer = await this.asset(o, neighbor.id);
+                if (peer.type === "VIDEO") continue;
+                const [image] = await this.images(o, peer, { includeDetails: false, maxDimension: 768 });
+                if (image?.url) {
+                  images.push({
+                    ...image,
+                    label: {
+                      role: "neighbor",
+                      relation: neighbor.relation,
+                      minutesOffset: neighbor.minutesOffset,
+                      assetId: peer.id,
+                      ...(neighbor.exifGps ? { exifGps: neighbor.exifGps } : {}),
+                    },
+                  });
+                }
+              } catch {
+                neighbor.previewUnavailable = true;
+              }
             }
           }
           result = await this.modelCall(o, (signal) => analyze(images, context, pass1Config, fetch, signal));

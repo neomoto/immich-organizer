@@ -352,3 +352,205 @@ test("multi-photo batching processes multiple geotagged images in one completion
   assert.deepEqual(analyzed, ["asset-1", "asset-2"]);
   assert.deepEqual(released, ["asset-3"]);
 });
+
+test("context populates same-day ±2h seriesNeighbors, omits hidden assets and >2h outliers", async () => {
+  const targetRow = {
+    owner: "owner",
+    id: "target-photo",
+    provenance: {},
+    facts: {},
+    snapshot: { type: "IMAGE", originalFileName: "IMG_0003.jpg", exifInfo: { dateTimeOriginal: "2026-06-08T14:00:00Z" } },
+  };
+  const { sql } = harness((q) => {
+    if (q.includes("AS capture_time")) {
+      return [
+        {
+          id: "prev-wide",
+          capture_time: "2026-06-08T13:55:00Z",
+          snapshot: {
+            originalFileName: "IMG_0002.jpg",
+            exifInfo: { latitude: 37.8087, longitude: -122.4098, city: "San Francisco", country: "USA" },
+          },
+          result: { caption: "Wide shot of Pier 39 harbor", location: { name: "Pier 39" }, event: "Pier visit", tags: ["pier", "harbor"] },
+        },
+        {
+          id: "hidden-peer",
+          capture_time: "2026-06-08T13:58:00Z",
+          snapshot: { originalFileName: "IMG_PRIVATE.jpg", exifInfo: {} },
+          result: { caption: "Private photo" },
+        },
+        {
+          id: "too-old",
+          capture_time: "2026-06-08T10:30:00Z",
+          snapshot: { originalFileName: "IMG_0001.jpg", exifInfo: {} },
+          result: null,
+        },
+        {
+          id: "next-sign",
+          capture_time: "2026-06-08T14:04:00Z",
+          snapshot: { originalFileName: "IMG_0004.jpg", exifInfo: {} },
+          result: null,
+        },
+      ];
+    }
+    return [];
+  });
+  const engine = new Engine(sql, {}, {});
+  engine.asset = async (_o, id) => {
+    if (id === "hidden-peer") throw Error("ineligible");
+    return {
+      id,
+      type: "IMAGE",
+      originalFileName: `${id}.jpg`,
+      exifInfo: id === "prev-wide" ? { latitude: 37.8087, longitude: -122.4098, city: "San Francisco" } : {},
+    };
+  };
+
+  const ctx = await engine.context(
+    { id: "owner" },
+    targetRow,
+    { id: "target-photo", originalFileName: "IMG_0003.jpg", exifInfo: { dateTimeOriginal: "2026-06-08T14:00:00Z" } },
+  );
+  assert.equal(ctx.seriesNeighbors.length, 2);
+  assert.deepEqual(ctx.seriesNeighbors.map((n) => [n.id, n.relation, n.minutesOffset]), [
+    ["next-sign", "next", 4],
+    ["prev-wide", "previous", -5],
+  ]);
+  assert.equal(ctx.seriesNeighbors[1].exifGps.latitude, 37.8087);
+  assert.equal(ctx.seriesNeighbors[1].analyzed.location, "Pier 39");
+});
+
+test("claimBatchPeers prefers same-day geotagged peers and work sends batch items in chronological order", async (t) => {
+  const rowLater = { ...row, id: "asset-late", attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } };
+  const rowEarly = { ...row, id: "asset-early", attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } };
+  const times = {
+    "asset-late": "2026-06-08T15:10:00Z",
+    "asset-early": "2026-06-08T15:02:00Z",
+  };
+  let seenOrder = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    seenOrder = body.messages[1].content
+      .filter((part) => part.type === "text")
+      .map((part) => JSON.parse(part.text).assetId);
+    return new Response(JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            results: [rowEarly.id, rowLater.id].map((assetId) => ({
+              assetId,
+              caption: `Shot ${assetId}`,
+              objects: ["building"],
+              activities: [],
+              tags: ["city"],
+              ocr: [],
+              category: "photo",
+              evidence: [{ id: "e1", kind: "visual", text: "Street view" }],
+              date: null,
+              location: null,
+              event: null,
+            })),
+          }),
+        },
+      }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+
+  const { sql, queries } = harness((q, values) => {
+    if (q.includes("RETURNING *")) return [rowLater];
+    if (q.includes("RETURNING target.*") && q.includes("ORDER BY coalesce")) return [rowEarly];
+    if (q.includes("UPDATE assets SET result=")) return [{ id: values[2] }];
+    return [];
+  });
+  const engine = new Engine(sql, {}, {
+    aiProvider: "direct",
+    vision: { key: "fake", base: "http://qwen.test/v1", model: "qwen4", reasoningEffort: "xhigh", batchSize: 4 },
+  });
+  engine.owner = async () => ({ id: "owner", settings: { enabled: true } });
+  engine.asset = async (_o, id) => ({
+    id,
+    type: "IMAGE",
+    originalFileName: `${id}.jpg`,
+    exifInfo: { latitude: 40.7, longitude: -74.0, dateTimeOriginal: times[id] },
+  });
+  engine.context = async (_o, _row, asset) => ({ assetId: asset.id, neighbors: [] });
+  engine.images = async (_o, asset) => [{ label: { role: "target", assetId: asset.id }, url: "data:image/jpeg;base64,AAAA" }];
+  engine.modelCall = async (_owner, send) => send(new AbortController().signal);
+
+  assert.equal(await engine.work(), true);
+  assert.ok(queries.some((q) => q.query.includes("RETURNING target.*") && q.query.includes("ORDER BY coalesce")));
+  assert.deepEqual(seenOrder, ["asset-early", "asset-late"]);
+});
+
+test("deep single-photo analysis attaches up to 2 compact ±15 min visual series neighbors", async (t) => {
+  const imageRequests = [];
+  let sentContent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sentContent = JSON.parse(init.body).messages[1].content;
+    return new Response(JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            caption: "Close-up of engraved fountain plaque",
+            objects: ["plaque"],
+            activities: [],
+            tags: ["monument"],
+            ocr: ["FOUNTAIN"],
+            category: "photo",
+            evidence: [{ id: "e1", kind: "visual", text: "Engraved bronze plaque" }],
+            date: null,
+            location: null,
+            event: null,
+          }),
+        },
+      }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+
+  const { sql } = harness((q, values) => (q.includes("RETURNING *") && !q.includes("UPDATE assets SET result="))
+    ? [{ ...row, attempts: 0, provenance: { verified: true, captureDate: "2026-06-08" } }]
+    : q.includes("UPDATE assets SET result=") ? [{ id: values[2] }] : []);
+  const engine = new Engine(sql, {}, {
+    aiProvider: "direct",
+    vision: { key: "fake", base: "http://qwen.test/v1", model: "qwen4", reasoningEffort: "xhigh", batchSize: 4 },
+  });
+  engine.owner = async () => ({ id: "owner", settings: { enabled: true, webLookup: false } });
+  engine.asset = async (_o, id) => ({
+    id,
+    type: "IMAGE",
+    originalFileName: `${id}.jpg`,
+    exifInfo: { dateTimeOriginal: "2026-06-08T14:00:00Z" },
+  });
+  engine.context = async () => ({
+    neighbors: [],
+    seriesNeighbors: [
+      { id: "prev-near", relation: "previous", minutesOffset: -3, exifGps: { latitude: 48.85, longitude: 2.35 } },
+      { id: "next-near", relation: "next", minutesOffset: 6 },
+      { id: "prev-far", relation: "previous", minutesOffset: -45 },
+    ],
+  });
+  engine.images = async (_o, asset, opts) => {
+    imageRequests.push({ id: asset.id, opts });
+    return [{ label: { role: "target", assetId: asset.id }, url: `data:image/jpeg;base64,${asset.id}` }];
+  };
+  engine.modelCall = async (_owner, send) => send(new AbortController().signal);
+
+  assert.equal(await engine.work(), true);
+  assert.deepEqual(imageRequests, [
+    { id: "asset", opts: { includeDetails: false, maxDimension: 1280 } },
+    { id: "prev-near", opts: { includeDetails: false, maxDimension: 768 } },
+    { id: "next-near", opts: { includeDetails: false, maxDimension: 768 } },
+  ]);
+  const labels = sentContent
+    .filter((part) => part.type === "text")
+    .slice(1)
+    .map((part) => JSON.parse(part.text));
+  assert.equal(labels[0].role, "target");
+  assert.equal(labels[1].role, "neighbor");
+  assert.equal(labels[1].relation, "previous");
+  assert.equal(labels[1].minutesOffset, -3);
+  assert.equal(labels[1].exifGps.latitude, 48.85);
+  assert.equal(labels[2].role, "neighbor");
+  assert.equal(labels[2].relation, "next");
+  assert.equal(labels[2].minutesOffset, 6);
+});
