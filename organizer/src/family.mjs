@@ -691,7 +691,8 @@ export async function applyPrivateEventGroups(sql, engine, owner) {
   const interrupted = new Set((await sql`SELECT DISTINCT asset FROM changes WHERE owner=${owner.id} AND kind='album' AND status='pending'`).map((row) => row.asset));
   for (const row of rows) {
     if (engine?.stopping) break;
-    const key = eventKey(owner.id, json(row.result, {}), row.provenance);
+    const fallbackDay = String(row.snapshot?.exifInfo?.dateTimeOriginal || row.snapshot?.fileCreatedAt || "").slice(0, 10);
+    const key = eventKey(owner.id, json(row.result, {}), row.provenance, fallbackDay);
     if (!key) continue;
     if (grouped.get(key)?.has(row.id) && !interrupted.has(row.id)) continue;
     try {

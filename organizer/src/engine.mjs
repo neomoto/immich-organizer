@@ -972,7 +972,10 @@ export class Engine {
    * write-ahead as an undoable 'album' change. `mutate` is the caller's
    * liveness-gated native write wrapper. */
   async groupEvent(o, a, row, result, mutate) {
-    const key = eventKey(o.id, result, row.provenance);
+    const fallbackDay = String(
+      a?.exifInfo?.dateTimeOriginal || row?.snapshot?.exifInfo?.dateTimeOriginal || a?.fileCreatedAt || row?.snapshot?.fileCreatedAt || "",
+    ).slice(0, 10);
+    const key = eventKey(o.id, result, row.provenance, fallbackDay);
     if (!key) return;
     // Advisory lock avoids creating the same album from parallel asset jobs.
     const event = await this.sql.begin(async (sql) => {
@@ -980,7 +983,8 @@ export class Engine {
       let [event] =
         await sql`SELECT * FROM events WHERE owner=${o.id} AND id=${key}`;
       if (!event) {
-        const title = `AI · ${result.event} · ${result.date.start}`;
+        const eventDay = result.date?.start || (fallbackDay.length === 10 ? fallbackDay : "");
+        const title = eventDay ? `AI · ${result.event} · ${eventDay}` : `AI · ${result.event}`;
         const albums = await this.api(o, "/albums");
         const album =
           albums.find(

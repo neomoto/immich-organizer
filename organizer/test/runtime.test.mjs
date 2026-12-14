@@ -102,7 +102,7 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
         'fill-only suggestions did not self-apply',
       );
       const canonical = await until(async () => success(await api('/assets/' + id)), a =>
-        a.exifInfo?.description === analysis.result.caption &&
+        a.exifInfo?.description === analysis.proposal.patch.description &&
         a.exifInfo?.latitude === 48.8566 &&
         a.exifInfo?.longitude === 2.3522,
       'the self-applied fill did not settle canonically');
@@ -115,7 +115,10 @@ test('isolated Immich session, analysis, mutations, undo and authorization', { s
       'the self-applied tags did not settle canonically');
       assert.equal(tagged.tags.some(tag => tag.value === 'AI/Synthetic'), true);
       const description = acceptedList.find(s => s.kind === 'description');
-      assert.equal(description.after.description, analysis.result.caption);
+      assert.equal(description.after.description, analysis.proposal.patch.description);
+      assert.ok(description.after.description.startsWith(analysis.result.caption));
+      assert.ok(description.after.description.includes('Place: Paris'));
+      assert.ok(description.after.description.includes('Text: 夏'));
       assert.equal(description.before.latitude ?? null, null);
       const tagSuggestion = acceptedList.find(s => s.kind === 'tag');
       assert.deepEqual(tagSuggestion.after.tags, ['AI/Synthetic']);

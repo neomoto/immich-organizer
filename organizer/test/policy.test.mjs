@@ -7,6 +7,8 @@ import {
   eligible,
   unchanged,
   eventKey,
+  formatNativeDescription,
+  formatNativeTags,
 } from "../src/policy.mjs";
 import { secretBox } from "../src/store.mjs";
 import { analyze, lookupPlace, normalizeObservation } from "../src/vision.mjs";
@@ -232,4 +234,65 @@ test("analyze forwards reasoningEffort and maxTokens and parses fenced JSON", as
   assert.equal(sent.reasoning_effort, "xhigh");
   assert.equal(sent.max_tokens, 16384);
   assert.deepEqual(result.activities, []);
+});
+test("formatNativeDescription appends Place, Event, and Text without duplicating caption content", () => {
+  const obs = {
+    ...observation(),
+    caption: "People walking in Almaty on a sunny afternoon.",
+    location: { name: "Almaty", latitude: 43.24, longitude: 76.89, precision: "city", kind: "capture", confidence: "high", evidenceIds: ["v1"] },
+    event: "Mountain Hike",
+    ocr: ["  KAZAKHSTAN  ", "KAZAKHSTAN", "Trail 12"],
+  };
+  const desc = formatNativeDescription(obs);
+  assert.equal(desc, "People walking in Almaty on a sunny afternoon.\nEvent: Mountain Hike\nText: KAZAKHSTAN | Trail 12");
+
+  const lowConfidence = formatNativeDescription({
+    ...obs,
+    location: { ...obs.location, name: "Unknown Guess", confidence: "low" },
+    event: null,
+    ocr: [Array(80).fill("word").join(" ")],
+  });
+  assert.equal(lowConfidence.includes("Place: Unknown Guess"), false);
+  assert.ok(lowConfidence.includes("\nText: "));
+  assert.ok(lowConfidence.length <= 3800);
+});
+test("formatNativeTags produces AI tags, special Type hierarchy, and bounded unique Activities", () => {
+  const tags = formatNativeTags({
+    tags: ["Receipt", "receipt", "Finance"],
+    category: "document",
+    activities: ["Scanning", "scanning", "Archiving", "Sorting", "IgnoredFourth"],
+  });
+  assert.deepEqual(tags, [
+    "AI/Receipt",
+    "AI/Finance",
+    "AI/Type/document",
+    "AI/Activity/Scanning",
+    "AI/Activity/Archiving",
+    "AI/Activity/Sorting",
+  ]);
+  const photoTags = formatNativeTags({
+    tags: ["Portrait"],
+    category: "photo",
+    activities: [],
+  });
+  assert.deepEqual(photoTags, ["AI/Portrait"]);
+});
+test("eventKey supports EXIF fallbackDay without provenance.group and splits days/events/places", () => {
+  const baseObs = {
+    ...observation(),
+    date: null,
+    location: { name: "Lisbon", latitude: 38.72, longitude: -9.14, precision: "city", kind: "capture", confidence: "high", evidenceIds: ["v1"] },
+    event: "City Walk",
+  };
+  const dayOne = eventKey("owner-1", baseObs, {}, "2026-06-08");
+  const dayOneAgain = eventKey("owner-1", baseObs, {}, "2026-06-08");
+  const dayTwo = eventKey("owner-1", baseObs, {}, "2026-06-09");
+  const otherEvent = eventKey("owner-1", { ...baseObs, event: "Dinner" }, {}, "2026-06-08");
+  const otherPlace = eventKey("owner-1", { ...baseObs, location: { ...baseObs.location, name: "Porto", latitude: 41.15, longitude: -8.61 } }, {}, "2026-06-08");
+  assert.ok(dayOne);
+  assert.equal(dayOne, dayOneAgain);
+  assert.notEqual(dayOne, dayTwo);
+  assert.notEqual(dayOne, otherEvent);
+  assert.notEqual(dayOne, otherPlace);
+  assert.equal(eventKey("owner-1", baseObs, {}, null), null);
 });

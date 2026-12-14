@@ -168,6 +168,66 @@ export function validateObservation(o) {
   return o;
 }
 
+const SPECIAL_CATEGORIES = new Set(["screenshot", "document", "scan", "illustration", "meme"]);
+
+export function formatNativeDescription(observation) {
+  const caption = String(observation?.caption || "").trim();
+  const lower = caption.toLowerCase();
+  const lines = caption ? [caption] : [];
+  const locName = observation?.location?.confidence !== "low"
+    ? String(observation?.location?.name || "").trim()
+    : "";
+  if (locName && !lower.includes(locName.toLowerCase())) {
+    lines.push(`Place: ${locName}`);
+  }
+  const event = String(observation?.event || "").trim();
+  if (event && !lower.includes(event.toLowerCase())) {
+    lines.push(`Event: ${event}`);
+  }
+  const ocrItems = [...new Set(
+    (Array.isArray(observation?.ocr) ? observation.ocr : [])
+      .map((entry) => String(entry || "").replace(/\s+/g, " ").trim())
+      .filter(Boolean),
+  )];
+  if (ocrItems.length) {
+    const ocrText = ocrItems.join(" | ").slice(0, 500);
+    if (ocrText && !lower.includes(ocrText.toLowerCase())) {
+      lines.push(`Text: ${ocrText}`);
+    }
+  }
+  return lines.join("\n").slice(0, 3800);
+}
+
+export function formatNativeTags(observation) {
+  const out = [];
+  const seen = new Set();
+  const pushTag = (raw) => {
+    const value = String(raw || "").trim().slice(0, 100);
+    if (!value) return false;
+    const tag = `AI/${value}`;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    out.push(tag);
+    return true;
+  };
+  for (const tag of Array.isArray(observation?.tags) ? observation.tags.slice(0, 15) : []) {
+    pushTag(tag);
+  }
+  if (SPECIAL_CATEGORIES.has(observation?.category)) {
+    pushTag(`Type/${observation.category}`);
+  }
+  let activityCount = 0;
+  for (const activity of Array.isArray(observation?.activities) ? observation.activities : []) {
+    const cleaned = String(activity || "").trim();
+    if (!cleaned || cleaned.length > 60) continue;
+    if (!pushTag(`Activity/${cleaned}`)) continue;
+    activityCount += 1;
+    if (activityCount >= 3) break;
+  }
+  return out;
+}
+
 // Only independently supplied, original capture metadata is an anchor. The model
 // cannot grant itself permission to replace existing metadata by declaring it bad.
 export function propose(
@@ -182,8 +242,10 @@ export function propose(
   const suggestDescriptions = settings.suggestDescriptions !== false;
   const suggestDates = settings.suggestDates !== false;
   const suggestPlaces = settings.suggestPlaces !== false;
-  if (suggestDescriptions && !locks.description && !exif.description?.trim())
-    patch.description = observation.caption;
+  if (suggestDescriptions && !locks.description && !exif.description?.trim()) {
+    const desc = formatNativeDescription(observation);
+    if (desc) patch.description = desc;
+  }
   const currentDay = (exif.dateTimeOriginal || asset.fileCreatedAt || "").slice(
     0,
     10,
@@ -245,12 +307,7 @@ export function propose(
     version: VERSION,
     patch,
     estimatedDate: d,
-    tags: suggestDescriptions
-      ? [...new Set(observation.tags)]
-          .slice(0, 15)
-          .map((t) => `AI/${t.trim().slice(0, 100)}`)
-          .filter((t) => t !== "AI/")
-      : [],
+    tags: suggestDescriptions ? formatNativeTags(observation) : [],
     estimatedLocation: l,
     locationApproximate: l ? l.precision !== "camera" : null,
     evidence: observation.evidence,
@@ -274,13 +331,12 @@ export function unchanged(asset, expected) {
     },
   );
 }
-export function eventKey(owner, observation, provenance) {
-  if (!observation.event || observation.date?.kind !== "capture") return null;
+export function eventKey(owner, observation, provenance = {}, fallbackDay = null) {
+  if (!observation.event) return null;
   const d = observation.date;
-  if (!d || d.confidence === "low") return null;
-  // Preserve separate source groups; a label like "birthday" is not a global event ID.
-  const sourceDay = provenance.verified && validDay(String(provenance.captureDate || "").slice(0,10)) ? provenance.captureDate.slice(0,10) : null;
-  if (!provenance.group) return null;
+  const sourceDay = provenance?.verified && validDay(String(provenance.captureDate || "").slice(0, 10))
+    ? provenance.captureDate.slice(0, 10)
+    : null;
   const normalize = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const location = observation.location?.kind === "capture" && observation.location.confidence !== "low"
     ? observation.location : null;
@@ -289,11 +345,26 @@ export function eventKey(owner, observation, provenance) {
   const scene = normalize(observation.event);
   const place = location ? [normalize(location.name), location.precision,
     Number(location.latitude.toFixed(2)), Number(location.longitude.toFixed(2))] : null;
+  if (provenance?.group) {
+    if (d?.kind !== "capture" || d.confidence === "low") return null;
+    return digest([
+      owner,
+      provenance.group,
+      sourceDay || d.start,
+      sourceDay || d.end,
+      scene,
+      place,
+    ]);
+  }
+  const exactDay = sourceDay
+    || (validDay(fallbackDay) ? fallbackDay : null)
+    || (d?.kind === "capture" && d.precision === "day" && d.confidence !== "low" && validDay(d.start) ? d.start : null);
+  if (!exactDay) return null;
   return digest([
     owner,
-    provenance.group || "",
-    sourceDay || d.start,
-    sourceDay || d.end,
+    `day:${exactDay}`,
+    exactDay,
+    exactDay,
     scene,
     place,
   ]);
